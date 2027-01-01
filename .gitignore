@@ -1,0 +1,27 @@
+# Web / Preview
+node_modules/
+build/
+dist/
+coverage/
+*.log
+.env*
+!.env.example
+
+# Android / Gradle
+.gradle/
+app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing secrets (NEVER commit these!)
+*.jks
+*.keystore
+keystore.properties
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

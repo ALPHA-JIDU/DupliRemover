@@ -1,0 +1,6 @@
+{
+  "name": "Duplicate Finder",
+  "description": "Native Android duplicate file finder with Kotlin WebView host, 3-stage SHA-256 scanning, strict keep-one safety rules, and per-volume recycle bin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

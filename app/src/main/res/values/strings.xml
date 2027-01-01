@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Duplicate Finder</string>
+    <string name="scan_channel_name">File Scanning</string>
+    <string name="scan_channel_description">Shows live progress while scanning storage for duplicate files.</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="notif_scanning_title">Scanning for duplicates</string>
+    <string name="notif_paused_title">Scan paused</string>
+    <string name="notif_complete_title">Scan complete</string>
+</resources>
