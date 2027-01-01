@@ -103,7 +103,8 @@ class DuplicateScanner(
                     )
                 )
 
-                val children = dir.listFiles() ?: run {
+                val children = dir.listFiles()
+                if (children == null) {
                     skippedCount++
                     continue
                 }
