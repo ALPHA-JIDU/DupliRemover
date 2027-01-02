@@ -63,8 +63,10 @@ class LocalMediaHandler(
     }
 
     init {
-        if (thumbCacheDir != null && !thumbCacheDir.exists()) {
-            runCatching { thumbCacheDir.mkdirs() }
+        thumbCacheDir?.let { cacheDir ->
+            if (!cacheDir.exists()) {
+                runCatching { cacheDir.mkdirs() }
+            }
         }
     }
 
@@ -74,7 +76,7 @@ class LocalMediaHandler(
                 val file = resolveAuthorizedFile(path) ?: return forbiddenOrNotFound(path)
                 serveThumbnail(file)
             }
-            Mode.PREVIEW -> handlePreview(path, "GET", null)
+            Mode.PREVIEW -> handlePreview(path, null, "GET")
         }
     }
 
