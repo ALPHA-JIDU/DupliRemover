@@ -50,13 +50,24 @@
       stageTotal: 3,
       isIndeterminate: false,
       percent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: -1,
       groupCount: 0,
       totalWastedBytes: 0,
       cacheHits: 0,
       skippedCount: 0,
       errorMessage: null
     },
+    quickFolders: [],
+    minFileSizeBytes: 0,
+    scanCategories: [],
+    includeHiddenFolders: true,
+    autoExpireBin: false,
+    keepScreenOn: false,
     filter: 'all',
+    searchQuery: '',
+    folderFilter: '',
+    availableFolders: [],
     sortBy: 'wasted',
     loadedGroups: [],
     groupIndex: new Map(),
@@ -76,6 +87,78 @@
     previewTarget: null,
     toastTimer: null
   };
+
+  let searchDebounceTimer = null;
+
+  const MAX_CONCURRENT_THUMBS = 4;
+  let thumbQueue = [];
+  let thumbInFlight = 0;
+  let thumbPaused = false;
+  let thumbObserver = null;
+
+  function ensureThumbObserver() {
+    if (thumbObserver || !('IntersectionObserver' in window)) return thumbObserver;
+    thumbObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        const img = entry.target;
+        thumbObserver.unobserve(img);
+        enqueueThumb(img);
+      });
+    }, { root: el('main-content'), rootMargin: '220px 0px' });
+    return thumbObserver;
+  }
+
+  function clearThumbQueue() {
+    thumbQueue = [];
+    if (thumbObserver) {
+      thumbObserver.disconnect();
+      thumbObserver = null;
+    }
+  }
+
+  function enqueueThumb(img) {
+    if (!img || !img.dataset || !img.dataset.thumbSrc) return;
+    const src = img.dataset.thumbSrc;
+    delete img.dataset.thumbSrc;
+    const priority = img.dataset.thumbCat === 'photos' ? 0 : 1;
+    thumbQueue.push({ img, src, priority });
+    thumbQueue.sort((a, b) => a.priority - b.priority);
+    pumpThumbQueue();
+  }
+
+  function observeThumb(img) {
+    if (!img || !img.dataset.thumbSrc) return;
+    const obs = ensureThumbObserver();
+    if (obs) {
+      obs.observe(img);
+    } else {
+      enqueueThumb(img);
+    }
+  }
+
+  function pumpThumbQueue() {
+    if (thumbPaused) return;
+    while (thumbInFlight < MAX_CONCURRENT_THUMBS && thumbQueue.length > 0) {
+      const job = thumbQueue.shift();
+      if (!job.img.isConnected) continue;
+      thumbInFlight++;
+      const finish = () => {
+        thumbInFlight = Math.max(0, thumbInFlight - 1);
+        pumpThumbQueue();
+      };
+      job.img.addEventListener('load', () => {
+        job.img.classList.add('is-loaded');
+        finish();
+      }, { once: true });
+      job.img.addEventListener('error', () => {
+        const box = job.img.parentElement;
+        if (box) box.innerHTML = categorySvg(job.img.dataset.thumbCat || 'others');
+        finish();
+      }, { once: true });
+      job.img.src = job.src;
+    }
+  }
 
   function bridge() {
     return window.AndroidBridge || null;
@@ -352,6 +435,43 @@
       });
     }
 
+    // Quick preset folders (DCIM, Pictures, Downloads, etc.)
+    const presetStrip = el('quick-folders-strip');
+    if (presetStrip) {
+      if (!state.quickFolders || state.quickFolders.length === 0) {
+        presetStrip.classList.add('hidden');
+        presetStrip.innerHTML = '';
+      } else {
+        presetStrip.classList.remove('hidden');
+        presetStrip.innerHTML = state.quickFolders.map((qf) => {
+          const active = state.selectedFolders.includes(qf.path);
+          return '<button class="chip-btn chip-btn-sm' + (active ? ' active' : '') + '" type="button" data-quick-preset="' + escapeHtml(qf.path) + '">' + escapeHtml(qf.label) + '</button>';
+        }).join('');
+        presetStrip.querySelectorAll('[data-quick-preset]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const p = btn.getAttribute('data-quick-preset');
+            if (state.selectedFolders.includes(p)) {
+              state.selectedFolders = state.selectedFolders.filter((x) => x !== p);
+            } else {
+              state.selectedFolders = state.selectedFolders.concat([p]);
+            }
+            if (bridge()) bridge().setSelectedFolders(JSON.stringify(state.selectedFolders));
+            renderScanView();
+          });
+        });
+      }
+    }
+
+    // Sync pre-scan filter controls
+    const minSizeSel = el('scan-min-size');
+    if (minSizeSel) minSizeSel.value = String(state.minFileSizeBytes || 0);
+    document.querySelectorAll('[data-scan-cat]').forEach((btn) => {
+      const cat = btn.getAttribute('data-scan-cat');
+      btn.classList.toggle('active', state.scanCategories.includes(cat));
+    });
+    const scanHiddenCb = el('toggle-scan-hidden');
+    if (scanHiddenCb) scanHiddenCb.checked = Boolean(state.includeHiddenFolders);
+
     const p = state.progress;
     const isRunning = p.state === 'scanning' || p.state === 'paused';
     const hasCompletedOrExisting = p.state === 'completed' || p.state === 'cancelled' || state.hasResults || state.totalGroups > 0;
@@ -384,13 +504,15 @@
         track.setAttribute('aria-valuenow', String(pct));
       }
 
-      // Real numeric subline: file ratio + byte ratio
+      // Real numeric subline: file ratio + byte ratio + live speed + ETA
       const parts = [];
       if (indeterminate) {
         if (p.bytesProcessed > 0) parts.push(formatBytes(p.bytesProcessed) + ' found');
       } else {
         if (p.hashTotal > 0) parts.push((p.hashedCount || 0) + ' / ' + p.hashTotal);
         if (p.bytesTotal > 0) parts.push(formatBytes(p.bytesProcessed || 0) + ' / ' + formatBytes(p.bytesTotal));
+        if (!isPaused && p.speedBytesPerSec > 0) parts.push(formatBytes(p.speedBytesPerSec) + '/s');
+        if (!isPaused && p.etaSeconds >= 0) parts.push('~' + formatEta(p.etaSeconds));
       }
       el('progress-subline').textContent = parts.join(' · ');
 
@@ -442,20 +564,47 @@
     });
   }
 
+  function formatEta(seconds) {
+    const s = Math.max(0, Math.round(Number(seconds) || 0));
+    if (s < 60) return s + 's left';
+    if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's left';
+    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm left';
+  }
+
+  function renderFolderFilterOptions() {
+    const sel = el('results-folder-filter');
+    if (!sel) return;
+    const current = state.folderFilter || '';
+    const folders = state.availableFolders || [];
+    let html = '<option value="">All folders</option>';
+    folders.forEach((f) => {
+      const label = f.split('/').slice(-2).join('/') || f;
+      const selected = f === current ? ' selected' : '';
+      html += '<option value="' + escapeHtml(f) + '"' + selected + '>' + escapeHtml(label) + '</option>';
+    });
+    sel.innerHTML = html;
+    sel.value = folders.includes(current) ? current : '';
+  }
+
   function loadGroups(reset) {
     if (!bridge()) return;
     syncFavoritesFromBridge();
     const offset = reset ? 0 : state.loadedGroups.length;
-    const raw = bridge().getGroupsPage(state.filter, state.sortBy, offset, BATCH_SIZE);
-    const data = safeParse(raw, { totalGroups: 0, totalWastedBytes: 0, categoryCounts: {}, groups: [], hasMore: false });
+    const raw = bridge().getGroupsPageFiltered
+      ? bridge().getGroupsPageFiltered(state.filter, state.sortBy, state.searchQuery, state.folderFilter, offset, BATCH_SIZE)
+      : bridge().getGroupsPage(state.filter, state.sortBy, offset, BATCH_SIZE);
+    const data = safeParse(raw, { totalGroups: 0, totalWastedBytes: 0, categoryCounts: {}, availableFolders: [], groups: [], hasMore: false });
 
     state.totalGroups = data.totalGroups || 0;
     state.totalWastedBytes = data.totalWastedBytes || 0;
     state.categoryCounts = data.categoryCounts || {};
+    state.availableFolders = data.availableFolders || [];
     state.hasMoreGroups = Boolean(data.hasMore);
     state.hasResults = ((data.categoryCounts && data.categoryCounts.all) || 0) > 0;
+    renderFolderFilterOptions();
 
     if (reset) {
+      clearThumbQueue();
       state.loadedGroups = data.groups || [];
       state.groupIndex.clear();
       el('groups-container').innerHTML = '';
@@ -578,7 +727,7 @@
         row.dataset.path = file.path;
 
         const thumbHtml = (file.category === 'photos' || file.category === 'videos') && file.thumbUrl
-          ? '<img src="' + escapeHtml(file.thumbUrl) + '" alt="" loading="lazy" decoding="async" />'
+          ? '<img data-thumb-src="' + escapeHtml(file.thumbUrl) + '" data-thumb-cat="' + escapeHtml(file.category) + '" alt="" decoding="async" />'
           : categorySvg(file.category);
 
         row.innerHTML =
@@ -601,10 +750,7 @@
 
         const img = row.querySelector('img');
         if (img) {
-          img.addEventListener('error', () => {
-            const box = row.querySelector('.thumb-box');
-            if (box) box.innerHTML = categorySvg(file.category);
-          });
+          observeThumb(img);
         }
 
         const checkbox = row.querySelector('input[type="checkbox"]');
@@ -704,7 +850,7 @@
       fileList.classList.remove('hidden');
       fileList.innerHTML = state.favoriteFiles.map((file) => {
         const thumbHtml = (file.category === 'photos' && file.thumbUrl)
-          ? '<img src="' + escapeHtml(file.thumbUrl) + '" alt="" loading="lazy" decoding="async" />'
+          ? '<img data-thumb-src="' + escapeHtml(file.thumbUrl) + '" data-thumb-cat="' + escapeHtml(file.category) + '" alt="" decoding="async" />'
           : categorySvg(file.category);
         return (
           '<div class="list-row saved-file-row" data-saved-path="' + escapeHtml(file.path) + '">' +
@@ -722,10 +868,7 @@
       }).join('');
 
       fileList.querySelectorAll('img').forEach((img) => {
-        img.addEventListener('error', () => {
-          const box = img.parentElement;
-          if (box) box.innerHTML = categorySvg('others');
-        });
+        observeThumb(img);
       });
 
       fileList.querySelectorAll('[data-open-saved]').forEach((btn) => {
@@ -947,12 +1090,29 @@
     el('btn-empty-bin').classList.toggle('hidden', state.binItems.length === 0);
     el('bin-empty').classList.toggle('hidden', state.binItems.length > 0);
 
+    const warnEl = el('bin-size-warning');
+    if (warnEl) {
+      const notes = [];
+      if (state.binTotalBytes >= 500 * 1024 * 1024 || state.binItems.length >= 100) {
+        notes.push('Bin is using ' + formatBytes(state.binTotalBytes) + ' (' + state.binItems.length + ' items). Empty it to reclaim space.');
+      }
+      if (state.autoExpireBin && state.binItems.length > 0) {
+        notes.push('Items older than 30 days are auto-deleted.');
+      }
+      if (notes.length > 0) {
+        warnEl.textContent = notes.join(' ');
+        warnEl.classList.remove('hidden');
+      } else {
+        warnEl.classList.add('hidden');
+      }
+    }
+
     const listEl = el('bin-list');
     listEl.classList.toggle('hidden', state.binItems.length === 0);
     listEl.innerHTML = state.binItems.map((item) => {
       const checked = state.selectedBinIds.has(item.id);
       const thumbHtml = (item.category === 'photos' && item.thumbUrl)
-        ? '<img src="' + escapeHtml(item.thumbUrl) + '" alt="" loading="lazy" decoding="async" />'
+        ? '<img data-thumb-src="' + escapeHtml(item.thumbUrl) + '" data-thumb-cat="' + escapeHtml(item.category) + '" alt="" decoding="async" />'
         : categorySvg(item.category);
       const originalDate = item.originalLastModified ? formatDate(item.originalLastModified) : 'Unknown';
       const deletedDate = item.deletedAt ? formatDate(item.deletedAt) : 'Unknown';
@@ -979,11 +1139,7 @@
       const id = row.getAttribute('data-bin-id');
       const img = row.querySelector('img');
       if (img) {
-        const item = state.binItems.find((i) => i.id === id);
-        img.addEventListener('error', () => {
-          const box = row.querySelector('.thumb-box');
-          if (box && item) box.innerHTML = categorySvg(item.category);
-        });
+        observeThumb(img);
       }
       const cb = row.querySelector('input[type="checkbox"]');
       const toggle = (val) => {
@@ -1080,11 +1236,154 @@
     );
   }
 
+  function renderMediaFallback(body, file, mediaEl) {
+    const code = mediaEl && mediaEl.error ? mediaEl.error.code : 0;
+    const reason = (code === 3 || code === 4)
+      ? 'Format not supported in inline preview'
+      : 'Preview unavailable';
+    const hasNative = Boolean(bridge() && typeof bridge().playMediaNative === 'function');
+    body.className = 'preview-body';
+    body.innerHTML =
+      '<div class="preview-error-state">' +
+        categorySvg(file.category) +
+        '<span class="meta-text">' + escapeHtml(reason) + '</span>' +
+        '<div class="preview-error-actions">' +
+          (hasNative ? '<button type="button" class="btn btn-primary btn-sm" id="btn-play-native">Play in player</button>' : '') +
+          '<button type="button" class="btn btn-secondary btn-sm" id="btn-fallback-open">Open with</button>' +
+        '</div>' +
+      '</div>';
+    const nativeBtn = body.querySelector('#btn-play-native');
+    if (nativeBtn) {
+      nativeBtn.addEventListener('click', () => {
+        if (bridge() && bridge().playMediaNative) bridge().playMediaNative(file.path);
+      });
+    }
+    const openBtn = body.querySelector('#btn-fallback-open');
+    if (openBtn) {
+      openBtn.addEventListener('click', () => {
+        if (bridge()) bridge().openFile(file.path, file.mimeType);
+      });
+    }
+  }
+
+  function attachPhotoZoom(container, img) {
+    container.classList.add('preview-body--zoom');
+    img.classList.add('zoomable-img');
+    let scale = 1;
+    let tx = 0;
+    let ty = 0;
+    let lastTapMs = 0;
+    let startDist = 0;
+    let startScale = 1;
+    let panStartX = 0;
+    let panStartY = 0;
+    let baseTx = 0;
+    let baseTy = 0;
+
+    function applyTransform(animate) {
+      img.style.transition = animate ? 'transform 0.16s ease' : 'none';
+      img.style.transform = 'translate(' + tx + 'px, ' + ty + 'px) scale(' + scale + ')';
+    }
+
+    function distance(t1, t2) {
+      const dx = t1.clientX - t2.clientX;
+      const dy = t1.clientY - t2.clientY;
+      return Math.hypot(dx, dy);
+    }
+
+    container.addEventListener('dblclick', () => {
+      if (scale > 1.05) {
+        scale = 1;
+        tx = 0;
+        ty = 0;
+      } else {
+        scale = 2.5;
+      }
+      applyTransform(true);
+    });
+
+    container.addEventListener('touchstart', (e) => {
+      if (e.touches.length === 2) {
+        startDist = distance(e.touches[0], e.touches[1]);
+        startScale = scale;
+      } else if (e.touches.length === 1) {
+        const now = Date.now();
+        if (now - lastTapMs < 280) {
+          if (scale > 1.05) {
+            scale = 1;
+            tx = 0;
+            ty = 0;
+          } else {
+            scale = 2.5;
+          }
+          applyTransform(true);
+          lastTapMs = 0;
+          return;
+        }
+        lastTapMs = now;
+        panStartX = e.touches[0].clientX;
+        panStartY = e.touches[0].clientY;
+        baseTx = tx;
+        baseTy = ty;
+      }
+    }, { passive: true });
+
+    container.addEventListener('touchmove', (e) => {
+      if (e.touches.length === 2 && startDist > 0) {
+        e.preventDefault();
+        const nextScale = startScale * (distance(e.touches[0], e.touches[1]) / startDist);
+        scale = Math.min(4, Math.max(1, nextScale));
+        if (scale <= 1.02) {
+          tx = 0;
+          ty = 0;
+        }
+        applyTransform(false);
+      } else if (e.touches.length === 1 && scale > 1.05) {
+        e.preventDefault();
+        const maxPan = (scale - 1) * 140;
+        tx = Math.min(maxPan, Math.max(-maxPan, baseTx + (e.touches[0].clientX - panStartX)));
+        ty = Math.min(maxPan, Math.max(-maxPan, baseTy + (e.touches[0].clientY - panStartY)));
+        applyTransform(false);
+      }
+    }, { passive: false });
+
+    container.addEventListener('touchend', () => {
+      if (scale <= 1.05) {
+        scale = 1;
+        tx = 0;
+        ty = 0;
+        applyTransform(true);
+      }
+    }, { passive: true });
+  }
+
+  function stepPreviewCopy(delta) {
+    if (!state.previewTarget || !state.previewTarget.group || !state.previewTarget.group.files) return;
+    const files = state.previewTarget.group.files;
+    if (files.length < 2) return;
+    const curIdx = files.findIndex((f) => f.path === state.previewTarget.file.path);
+    const nextIdx = (curIdx + delta + files.length) % files.length;
+    openPreview(state.previewTarget.group, files[nextIdx]);
+  }
+
   function openPreview(group, file) {
     releasePreviewMedia();
+    thumbPaused = true;
     state.previewTarget = { group, file };
     el('preview-title').textContent = file.name;
     updatePreviewStar(state.favoriteFileSet.has(file.path));
+
+    const copyNav = el('preview-copy-nav');
+    if (copyNav) {
+      if (group && group.files && group.files.length >= 2) {
+        const idx = group.files.findIndex((f) => f.path === file.path);
+        el('preview-copy-label').textContent = 'Copy ' + (idx + 1) + ' of ' + group.files.length;
+        copyNav.classList.remove('hidden');
+      } else {
+        copyNav.classList.add('hidden');
+      }
+    }
+
     const body = el('preview-body');
     body.className = 'preview-body';
     body.innerHTML = '';
@@ -1100,6 +1399,7 @@
         body.innerHTML = '<div class="meta-text">Preview unavailable</div>';
       });
       body.appendChild(img);
+      attachPhotoZoom(body, img);
     } else if (file.category === 'videos' && file.previewUrl) {
       body.classList.add('preview-body--media');
       const video = document.createElement('video');
@@ -1108,10 +1408,7 @@
       video.preload = 'metadata';
       video.setAttribute('controlsList', 'nodownload');
       video.src = file.previewUrl;
-      video.addEventListener('error', () => {
-        body.className = 'preview-body';
-        body.innerHTML = '<div class="meta-text">Preview unavailable</div>';
-      });
+      video.addEventListener('error', () => renderMediaFallback(body, file, video));
       body.appendChild(video);
     } else if (file.category === 'audio' && file.previewUrl) {
       body.classList.add('preview-body--audio');
@@ -1120,13 +1417,10 @@
       iconWrap.innerHTML = categorySvg('audio');
       const audio = document.createElement('audio');
       audio.controls = true;
-      audio.preload = 'metadata';
+      audio.preload = 'auto';
       audio.setAttribute('controlsList', 'nodownload');
       audio.src = file.previewUrl;
-      audio.addEventListener('error', () => {
-        body.className = 'preview-body';
-        body.innerHTML = '<div class="meta-text">Preview unavailable</div>';
-      });
+      audio.addEventListener('error', () => renderMediaFallback(body, file, audio));
       body.appendChild(iconWrap);
       body.appendChild(audio);
     } else if (file.category === 'documents' && bridge() && /\.(txt|md|csv|json|xml|log)$/i.test(file.name)) {
@@ -1136,7 +1430,7 @@
       pre.textContent = bridge().getTextPreview(file.path) || 'No preview';
       body.appendChild(pre);
     } else {
-      body.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:16px">' +
+      body.innerHTML = '<div class="preview-error-state">' +
         categorySvg(file.category) +
         '<span class="meta-text">Use "Open with" to view</span>' +
         '</div>';
@@ -1169,6 +1463,8 @@
     releasePreviewMedia();
     el('preview-modal').classList.add('hidden');
     state.previewTarget = null;
+    thumbPaused = false;
+    pumpThumbQueue();
   }
 
   function renderSettingsView() {
@@ -1199,6 +1495,13 @@
         });
       });
     }
+
+    const keepOnCb = el('toggle-keep-screen-on');
+    if (keepOnCb) keepOnCb.checked = Boolean(state.keepScreenOn);
+    const expireCb = el('toggle-auto-expire-bin');
+    if (expireCb) expireCb.checked = Boolean(state.autoExpireBin);
+    const settingsHiddenCb = el('toggle-settings-hidden');
+    if (settingsHiddenCb) settingsHiddenCb.checked = Boolean(state.includeHiddenFolders);
   }
 
   function bindEvents() {
@@ -1250,6 +1553,93 @@
       state.sortBy = e.target.value;
       loadGroups(true);
     });
+
+    const minSizeSel = el('scan-min-size');
+    if (minSizeSel) {
+      minSizeSel.addEventListener('change', (e) => {
+        const val = Number(e.target.value) || 0;
+        state.minFileSizeBytes = val;
+        if (bridge() && bridge().setMinFileSizeBytes) bridge().setMinFileSizeBytes(val);
+      });
+    }
+
+    document.querySelectorAll('[data-scan-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cat = btn.getAttribute('data-scan-cat');
+        if (state.scanCategories.includes(cat)) {
+          state.scanCategories = state.scanCategories.filter((c) => c !== cat);
+        } else {
+          state.scanCategories = state.scanCategories.concat([cat]);
+        }
+        if (bridge() && bridge().setScanCategories) {
+          bridge().setScanCategories(JSON.stringify(state.scanCategories));
+        }
+        renderScanView();
+      });
+    });
+
+    const setHiddenPref = (val) => {
+      state.includeHiddenFolders = Boolean(val);
+      if (bridge() && bridge().setIncludeHiddenFolders) {
+        bridge().setIncludeHiddenFolders(state.includeHiddenFolders);
+      }
+      const a = el('toggle-scan-hidden');
+      const b = el('toggle-settings-hidden');
+      if (a) a.checked = state.includeHiddenFolders;
+      if (b) b.checked = state.includeHiddenFolders;
+    };
+    const scanHiddenCb = el('toggle-scan-hidden');
+    if (scanHiddenCb) scanHiddenCb.addEventListener('change', () => setHiddenPref(scanHiddenCb.checked));
+    const settingsHiddenCb = el('toggle-settings-hidden');
+    if (settingsHiddenCb) settingsHiddenCb.addEventListener('change', () => setHiddenPref(settingsHiddenCb.checked));
+
+    const keepOnCb = el('toggle-keep-screen-on');
+    if (keepOnCb) {
+      keepOnCb.addEventListener('change', () => {
+        state.keepScreenOn = keepOnCb.checked;
+        if (bridge() && bridge().setKeepScreenOn) bridge().setKeepScreenOn(state.keepScreenOn);
+      });
+    }
+
+    const expireCb = el('toggle-auto-expire-bin');
+    if (expireCb) {
+      expireCb.addEventListener('change', () => {
+        state.autoExpireBin = expireCb.checked;
+        if (bridge() && bridge().setAutoExpireBin) bridge().setAutoExpireBin(state.autoExpireBin);
+      });
+    }
+
+    const searchInput = el('results-search-input');
+    const searchClear = el('results-search-clear');
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        state.searchQuery = searchInput.value;
+        if (searchClear) searchClear.classList.toggle('hidden', !state.searchQuery);
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => loadGroups(true), 160);
+      });
+    }
+    if (searchClear && searchInput) {
+      searchClear.addEventListener('click', () => {
+        searchInput.value = '';
+        state.searchQuery = '';
+        searchClear.classList.add('hidden');
+        loadGroups(true);
+      });
+    }
+
+    const folderFilterSel = el('results-folder-filter');
+    if (folderFilterSel) {
+      folderFilterSel.addEventListener('change', (e) => {
+        state.folderFilter = e.target.value;
+        loadGroups(true);
+      });
+    }
+
+    const prevCopyBtn = el('preview-prev-copy');
+    const nextCopyBtn = el('preview-next-copy');
+    if (prevCopyBtn) prevCopyBtn.addEventListener('click', () => stepPreviewCopy(-1));
+    if (nextCopyBtn) nextCopyBtn.addEventListener('click', () => stepPreviewCopy(1));
 
     document.querySelectorAll('[data-auto]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1396,6 +1786,12 @@
       state.excludedFolders = init.excludedFolders || [];
       state.selectedFolders = init.selectedFolders || [];
       state.favoriteFolders = init.favoriteFolders || [];
+      state.quickFolders = init.quickFolders || [];
+      state.minFileSizeBytes = Number(init.minFileSizeBytes) || 0;
+      state.scanCategories = Array.isArray(init.scanCategories) ? init.scanCategories : [];
+      state.includeHiddenFolders = init.includeHiddenFolders !== undefined ? Boolean(init.includeHiddenFolders) : true;
+      state.autoExpireBin = Boolean(init.autoExpireBin);
+      state.keepScreenOn = Boolean(init.keepScreenOn);
       state.hasResults = Boolean(init.hasResults);
       state.progress = init.progress || state.progress;
       state.cacheCount = init.cacheCount || 0;

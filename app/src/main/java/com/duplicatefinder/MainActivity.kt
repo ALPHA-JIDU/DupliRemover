@@ -11,13 +11,22 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.app.Dialog
+import android.graphics.Color
+import android.view.Gravity
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -32,8 +41,10 @@ import com.duplicatefinder.bridge.AndroidBridge
 import com.duplicatefinder.bridge.BridgeHost
 import com.duplicatefinder.bridge.LocalMediaHandler
 import com.duplicatefinder.model.ScanProgress
+import com.duplicatefinder.model.ScanState
 import com.duplicatefinder.prefs.AppPreferences
 import com.duplicatefinder.service.ScanRepository
+import com.duplicatefinder.storage.LastScanStore
 import com.duplicatefinder.storage.RecycleBinManager
 import com.duplicatefinder.storage.VolumeManager
 import org.json.JSONObject
@@ -56,6 +67,7 @@ class MainActivity : AppCompatActivity(), BridgeHost {
     private var pendingPickerPurpose: String = "scan"
 
     private val progressListener: (ScanProgress) -> Unit = { progress ->
+        updateKeepScreenOn()
         dispatchEvent("scanProgress", progressToJson(progress).toString())
     }
 
@@ -91,12 +103,26 @@ class MainActivity : AppCompatActivity(), BridgeHost {
         volumeManager = VolumeManager(applicationContext)
         recycleBin = RecycleBinManager(volumeRootsProvider = { volumeManager.volumeRoots() })
 
+        // Restore last completed scan snapshot if process was reclaimed by Android.
+        if (!ScanRepository.isRunning() && ScanRepository.groups.isEmpty()) {
+            val snapshot = LastScanStore(applicationContext).load()
+            if (snapshot != null) {
+                ScanRepository.updateGroups(snapshot.groups)
+                ScanRepository.updateProgress(snapshot.progress)
+            }
+        }
+
         previewMediaHandler = LocalMediaHandler(volumeManager, LocalMediaHandler.Mode.PREVIEW)
+        val thumbHandler = LocalMediaHandler(
+            volumeManager,
+            LocalMediaHandler.Mode.THUMB,
+            File(cacheDir, "thumbs")
+        )
 
         assetLoader = WebViewAssetLoader.Builder()
             .setDomain(ASSET_HOST)
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .addPathHandler("/thumbs/", LocalMediaHandler(volumeManager, LocalMediaHandler.Mode.THUMB))
+            .addPathHandler("/thumbs/", thumbHandler)
             .addPathHandler("/preview/", previewMediaHandler)
             .build()
 
@@ -121,13 +147,15 @@ class MainActivity : AppCompatActivity(), BridgeHost {
             allowFileAccess = false
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            cacheMode = WebSettings.LOAD_NO_CACHE
+            cacheMode = WebSettings.LOAD_DEFAULT
             databaseEnabled = false
             mediaPlaybackRequiresUserGesture = true
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
         }
+
+        webView.webChromeClient = WebChromeClient()
 
         val bridge = AndroidBridge(
             context = applicationContext,
@@ -148,7 +176,11 @@ class MainActivity : AppCompatActivity(), BridgeHost {
                     val encodedPath = uri.encodedPath ?: ""
                     if (encodedPath.startsWith("/preview/")) {
                         val token = encodedPath.removePrefix("/preview/")
-                        return previewMediaHandler.handlePreview(token, request.requestHeaders)
+                        return previewMediaHandler.handlePreview(
+                            token,
+                            request.requestHeaders,
+                            request.method ?: "GET"
+                        )
                     }
                     return assetLoader.shouldInterceptRequest(uri)
                 }
@@ -194,7 +226,12 @@ class MainActivity : AppCompatActivity(), BridgeHost {
 
     override fun onResume() {
         super.onResume()
+        volumeManager.invalidateCache()
         val granted = Environment.isExternalStorageManager()
+        if (granted && prefs.getAutoExpireBin()) {
+            runCatching { recycleBin.purgeExpired(30) }
+        }
+        updateKeepScreenOn()
         val payload = JSONObject().apply {
             put("hasPermission", granted)
             put("volumes", JSONObject().put("count", volumeManager.listVolumes().size))
@@ -222,6 +259,8 @@ class MainActivity : AppCompatActivity(), BridgeHost {
             put("stageTotal", p.stageTotal)
             put("isIndeterminate", p.isIndeterminate)
             put("percent", p.percent)
+            put("speedBytesPerSec", p.speedBytesPerSec)
+            put("etaSeconds", p.etaSeconds)
             put("groupCount", p.groupCount)
             put("totalWastedBytes", p.totalWastedBytes)
             put("cacheHits", p.cacheHits)
@@ -319,10 +358,97 @@ class MainActivity : AppCompatActivity(), BridgeHost {
         }
     }
 
+    override fun playMediaNative(path: String) {
+        runOnUiThread {
+            if (!volumeManager.isPathInsideKnownVolume(path)) {
+                Toast.makeText(this, "Cannot access this path.", Toast.LENGTH_SHORT).show()
+                return@runOnUiThread
+            }
+            val file = File(path)
+            if (!file.exists() || !file.isFile) {
+                Toast.makeText(this, "File no longer exists.", Toast.LENGTH_SHORT).show()
+                return@runOnUiThread
+            }
+
+            val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            val root = FrameLayout(this).apply {
+                setBackgroundColor(Color.BLACK)
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+
+            val videoView = VideoView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER
+                )
+            }
+            val controller = MediaController(this)
+            controller.setAnchorView(videoView)
+            videoView.setMediaController(controller)
+
+            val closeBtn = Button(this).apply {
+                text = "Close"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0x99000000.toInt())
+                setPadding(36, 18, 36, 18)
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                ).apply {
+                    topMargin = 48
+                    rightMargin = 32
+                }
+                setOnClickListener { dialog.dismiss() }
+            }
+
+            videoView.setOnPreparedListener { mp ->
+                mp.isLooping = false
+                videoView.start()
+            }
+            videoView.setOnErrorListener { _, _, _ ->
+                Toast.makeText(this, "Format not supported by device player.", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+                true
+            }
+            dialog.setOnDismissListener {
+                runCatching { videoView.stopPlayback() }
+            }
+
+            root.addView(videoView)
+            root.addView(closeBtn)
+            dialog.setContentView(root)
+            dialog.show()
+
+            val uri = try {
+                FileProvider.getUriForFile(this, "${applicationContext.packageName}.fileprovider", file)
+            } catch (_: Exception) {
+                Uri.fromFile(file)
+            }
+            videoView.setVideoURI(uri)
+        }
+    }
+
     override fun applyThemeMode(mode: String) {
         runOnUiThread {
             applyNightMode(mode)
             updateSystemBarAppearance(mode)
+        }
+    }
+
+    override fun updateKeepScreenOn() {
+        runOnUiThread {
+            val shouldKeepOn = prefs.getKeepScreenOn() &&
+                ScanRepository.progress.state == ScanState.SCANNING
+            if (shouldKeepOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
         }
     }
 

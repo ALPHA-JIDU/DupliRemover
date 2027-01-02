@@ -19,9 +19,48 @@ class AppPreferences(context: Context) {
         private const val KEY_SELECTED_FOLDERS = "selected_folders"
         private const val KEY_FAVORITE_FILES = "favorite_files_json"
         private const val KEY_FAVORITE_FOLDERS = "favorite_folders"
+        private const val KEY_MIN_FILE_SIZE = "min_file_size_bytes"
+        private const val KEY_SCAN_CATEGORIES = "scan_categories"
+        private const val KEY_INCLUDE_HIDDEN = "include_hidden_folders"
+        private const val KEY_AUTO_EXPIRE_BIN = "auto_expire_bin_30d"
+        private const val KEY_KEEP_SCREEN_ON = "keep_screen_on_scan"
         const val THEME_SYSTEM = "system"
         const val THEME_LIGHT = "light"
         const val THEME_DARK = "dark"
+    }
+
+    fun getMinFileSizeBytes(): Long = prefs.getLong(KEY_MIN_FILE_SIZE, 0L).coerceAtLeast(0L)
+
+    fun setMinFileSizeBytes(bytes: Long) {
+        prefs.edit().putLong(KEY_MIN_FILE_SIZE, bytes.coerceAtLeast(0L)).apply()
+    }
+
+    fun getScanCategories(): Set<String> {
+        return prefs.getStringSet(KEY_SCAN_CATEGORIES, emptySet())?.toSet() ?: emptySet()
+    }
+
+    fun setScanCategories(categories: List<String>) {
+        val valid = FileCategory.entries.map { it.id }.toSet()
+        val filtered = categories.filter { it in valid }.toSet()
+        prefs.edit().putStringSet(KEY_SCAN_CATEGORIES, filtered).apply()
+    }
+
+    fun getIncludeHiddenFolders(): Boolean = prefs.getBoolean(KEY_INCLUDE_HIDDEN, true)
+
+    fun setIncludeHiddenFolders(include: Boolean) {
+        prefs.edit().putBoolean(KEY_INCLUDE_HIDDEN, include).apply()
+    }
+
+    fun getAutoExpireBin(): Boolean = prefs.getBoolean(KEY_AUTO_EXPIRE_BIN, false)
+
+    fun setAutoExpireBin(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_EXPIRE_BIN, enabled).apply()
+    }
+
+    fun getKeepScreenOn(): Boolean = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, enabled).apply()
     }
 
     fun getThemeMode(): String {

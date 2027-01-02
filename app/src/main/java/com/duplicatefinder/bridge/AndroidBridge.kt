@@ -1,6 +1,7 @@
 package com.duplicatefinder.bridge
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.os.Environment
 import android.webkit.JavascriptInterface
 import com.duplicatefinder.cache.SqliteHashCache
@@ -18,6 +19,7 @@ import com.duplicatefinder.prefs.AppPreferences
 import com.duplicatefinder.safety.SafetyPolicy
 import com.duplicatefinder.service.ScanRepository
 import com.duplicatefinder.service.ScanService
+import com.duplicatefinder.storage.LastScanStore
 import com.duplicatefinder.storage.RecycleBinManager
 import com.duplicatefinder.storage.VolumeManager
 import org.json.JSONArray
@@ -30,7 +32,9 @@ interface BridgeHost {
     fun requestNotificationPermissionIfNeeded()
     fun openFolderPicker(purpose: String)
     fun openFileExternally(path: String, mimeType: String)
+    fun playMediaNative(path: String)
     fun applyThemeMode(mode: String)
+    fun updateKeepScreenOn()
     fun dispatchEvent(eventName: String, jsonPayload: String)
 }
 
@@ -53,6 +57,12 @@ class AndroidBridge(
         obj.put("selectedFolders", JSONArray(prefs.getSelectedFolders()))
         obj.put("favoriteFolders", JSONArray(prefs.getFavoriteFolders()))
         obj.put("favoriteFilesCount", prefs.getFavoriteFiles().size)
+        obj.put("minFileSizeBytes", prefs.getMinFileSizeBytes())
+        obj.put("scanCategories", JSONArray(prefs.getScanCategories().toList()))
+        obj.put("includeHiddenFolders", prefs.getIncludeHiddenFolders())
+        obj.put("autoExpireBin", prefs.getAutoExpireBin())
+        obj.put("keepScreenOn", prefs.getKeepScreenOn())
+        obj.put("quickFolders", quickFoldersJson())
         obj.put("progress", progressToJson(ScanRepository.progress))
         obj.put("binCount", recycleBin.listItems().size)
         obj.put("hasResults", ScanRepository.groups.isNotEmpty())
@@ -101,6 +111,7 @@ class AndroidBridge(
     fun clearScanResults() {
         if (!ScanRepository.isRunning()) {
             ScanRepository.reset()
+            LastScanStore(context).clear()
         }
     }
 
@@ -126,12 +137,41 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun getGroupsPage(filter: String, sortBy: String, offset: Int, limit: Int): String {
+        return getGroupsPageFiltered(filter, sortBy, "", "", offset, limit)
+    }
+
+    @JavascriptInterface
+    fun getGroupsPageFiltered(
+        filter: String,
+        sortBy: String,
+        searchQuery: String,
+        folderFilter: String,
+        offset: Int,
+        limit: Int
+    ): String {
         val allGroups = ScanRepository.groups
         val favPaths = prefs.getFavoriteFilePaths()
-        val filtered = when (filter) {
-            "", "all" -> allGroups
-            "favorites" -> allGroups.filter { g -> g.files.any { it.path in favPaths } }
-            else -> allGroups.filter { it.category.id == filter }
+        val query = searchQuery.trim().lowercase()
+        val normFolder = folderFilter.trim().replace('\\', '/').trimEnd('/').lowercase()
+
+        val filtered = allGroups.filter { g ->
+            val catOk = when (filter) {
+                "", "all" -> true
+                "favorites" -> g.files.any { it.path in favPaths }
+                else -> g.category.id == filter
+            }
+            if (!catOk) {
+                false
+            } else {
+                val queryOk = query.isEmpty() || g.files.any { f ->
+                    f.name.lowercase().contains(query) || f.parentPath.lowercase().contains(query)
+                }
+                val folderOk = normFolder.isEmpty() || g.files.any { f ->
+                    val p = f.parentPath.replace('\\', '/').trimEnd('/').lowercase()
+                    p == normFolder || p.startsWith("$normFolder/")
+                }
+                queryOk && folderOk
+            }
         }
 
         val sorted = when (sortBy) {
@@ -152,11 +192,29 @@ class AndroidBridge(
             counts.put(cat.id, allGroups.count { it.category == cat })
         }
 
+        // Top folders sorted by wasted bytes for quick folder filtering in Results
+        val folderWasted = LinkedHashMap<String, Long>()
+        for (g in allGroups) {
+            val distinctParents = g.files.map { it.parentPath }.distinct()
+            for (parent in distinctParents) {
+                if (parent.isNotEmpty()) {
+                    folderWasted[parent] = (folderWasted[parent] ?: 0L) + g.size
+                }
+            }
+        }
+        val topFolders = JSONArray().apply {
+            folderWasted.entries
+                .sortedByDescending { it.value }
+                .take(30)
+                .forEach { put(it.key) }
+        }
+
         val totalWasted = filtered.sumOf { it.wastedBytes }
         val response = JSONObject()
         response.put("totalGroups", filtered.size)
         response.put("totalWastedBytes", totalWasted)
         response.put("categoryCounts", counts)
+        response.put("availableFolders", topFolders)
         response.put("offset", safeOffset)
         response.put("hasMore", safeOffset + slice.size < filtered.size)
         response.put("groups", JSONArray().apply {
@@ -231,7 +289,7 @@ class AndroidBridge(
                         put("mimeType", f.mimeType)
                         put("savedAt", f.savedAt)
                         put("exists", File(f.path).exists())
-                        put("thumbUrl", "/thumbs/$token")
+                        put("thumbUrl", "/thumbs/$token?v=${f.size}_${f.lastModified}")
                         put("previewUrl", "/preview/$token")
                     })
                 }
@@ -326,13 +384,18 @@ class AndroidBridge(
         }
         ScanRepository.updateGroups(updatedGroups)
         if (ScanRepository.progress.state == ScanState.COMPLETED) {
-            ScanRepository.updateProgress(
-                ScanRepository.progress.copy(
-                    groupCount = updatedGroups.size,
-                    totalWastedBytes = updatedGroups.sumOf { it.wastedBytes }
-                )
+            val updatedProgress = ScanRepository.progress.copy(
+                groupCount = updatedGroups.size,
+                totalWastedBytes = updatedGroups.sumOf { it.wastedBytes }
             )
+            ScanRepository.updateProgress(updatedProgress)
+            if (updatedGroups.isEmpty()) {
+                LastScanStore(context).clear()
+            } else {
+                LastScanStore(context).save(updatedProgress, updatedGroups)
+            }
         }
+        notifyMediaScanner(movedPaths.toList())
 
         val outcome = MoveToBinResult(
             movedCount = movedPaths.size,
@@ -368,6 +431,7 @@ class AndroidBridge(
     fun restoreFromBin(idsJson: String): String {
         val ids = parseStringArray(idsJson).toSet()
         val result = recycleBin.restoreItems(ids)
+        notifyMediaScanner(result.restored.map { it.restoredPath })
         return JSONObject().apply {
             put("restored", JSONArray().apply {
                 result.restored.forEach { r ->
@@ -411,6 +475,11 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun playMediaNative(path: String) {
+        host.playMediaNative(path)
+    }
+
+    @JavascriptInterface
     fun getTextPreview(path: String): String {
         if (!volumeManager.isPathInsideKnownVolume(path)) return ""
         val file = File(path)
@@ -446,6 +515,71 @@ class AndroidBridge(
     fun setThemeMode(mode: String) {
         prefs.setThemeMode(mode)
         host.applyThemeMode(mode)
+    }
+
+    @JavascriptInterface
+    fun setMinFileSizeBytes(bytes: Long) {
+        prefs.setMinFileSizeBytes(bytes)
+    }
+
+    @JavascriptInterface
+    fun setScanCategories(categoriesJson: String) {
+        prefs.setScanCategories(parseStringArray(categoriesJson))
+    }
+
+    @JavascriptInterface
+    fun setIncludeHiddenFolders(include: Boolean) {
+        prefs.setIncludeHiddenFolders(include)
+    }
+
+    @JavascriptInterface
+    fun setAutoExpireBin(enabled: Boolean) {
+        prefs.setAutoExpireBin(enabled)
+    }
+
+    @JavascriptInterface
+    fun setKeepScreenOn(enabled: Boolean) {
+        prefs.setKeepScreenOn(enabled)
+        host.updateKeepScreenOn()
+    }
+
+    @JavascriptInterface
+    fun getQuickFolders(): String = quickFoldersJson().toString()
+
+    private fun quickFoldersJson(): JSONArray {
+        val arr = JSONArray()
+        val roots = volumeManager.volumeRoots()
+        val primary = roots.firstOrNull() ?: return arr
+        val candidates = listOf(
+            "DCIM" to "DCIM",
+            "Pictures" to "Pictures",
+            "Download" to "Downloads",
+            "Documents" to "Documents",
+            "Music" to "Music",
+            "Movies" to "Movies"
+        )
+        for ((dirName, label) in candidates) {
+            val f = File(primary, dirName)
+            if (f.exists() && f.isDirectory) {
+                arr.put(JSONObject().apply {
+                    put("label", label)
+                    put("path", f.absolutePath)
+                })
+            }
+        }
+        return arr
+    }
+
+    private fun notifyMediaScanner(paths: List<String>) {
+        if (paths.isEmpty()) return
+        runCatching {
+            MediaScannerConnection.scanFile(
+                context,
+                paths.toTypedArray(),
+                null,
+                null
+            )
+        }
     }
 
     @JavascriptInterface
@@ -511,6 +645,8 @@ class AndroidBridge(
             put("stageTotal", p.stageTotal)
             put("isIndeterminate", p.isIndeterminate)
             put("percent", p.percent)
+            put("speedBytesPerSec", p.speedBytesPerSec)
+            put("etaSeconds", p.etaSeconds)
             put("groupCount", p.groupCount)
             put("totalWastedBytes", p.totalWastedBytes)
             put("cacheHits", p.cacheHits)
@@ -541,7 +677,7 @@ class AndroidBridge(
                         put("category", file.category.id)
                         put("mimeType", file.mimeType)
                         put("isFavorite", file.path in favPaths)
-                        put("thumbUrl", "/thumbs/$token")
+                        put("thumbUrl", "/thumbs/$token?v=${file.size}_${file.lastModified}")
                         put("previewUrl", "/preview/$token")
                     })
                 }
@@ -561,7 +697,7 @@ class AndroidBridge(
             put("hash", item.hash)
             put("volumeRoot", item.volumeRoot)
             put("category", item.category.id)
-            put("thumbUrl", "/thumbs/$token")
+            put("thumbUrl", "/thumbs/$token?v=${item.size}_${item.originalLastModified}")
         }
     }
 

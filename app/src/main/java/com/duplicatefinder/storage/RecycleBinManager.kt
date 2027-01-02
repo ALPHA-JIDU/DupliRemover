@@ -267,6 +267,17 @@ class RecycleBinManager(
         return deleteForever(allIds)
     }
 
+    fun purgeExpired(maxAgeDays: Int, nowMs: Long = System.currentTimeMillis()): DeleteForeverResult = synchronized(lock) {
+        if (maxAgeDays <= 0) return DeleteForeverResult(0, emptyList())
+        val cutoff = nowMs - (maxAgeDays.toLong() * 86_400_000L)
+        val expiredIds = listItems()
+            .filter { it.deletedAt > 0L && it.deletedAt < cutoff }
+            .map { it.id }
+            .toSet()
+        if (expiredIds.isEmpty()) return DeleteForeverResult(0, emptyList())
+        return deleteForever(expiredIds)
+    }
+
     internal fun resolveNonOverwritingTarget(original: File): File {
         if (!original.exists()) return original
         val parent = original.parentFile

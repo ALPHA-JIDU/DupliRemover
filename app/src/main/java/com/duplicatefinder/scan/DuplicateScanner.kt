@@ -44,16 +44,22 @@ class DuplicateScanner(
      * - [ScanMode.FULL_HASH]: Stage 3 (compute full SHA-256 on every file directly)
      * - [ScanMode.MIXED_THREE_STAGE]: Full 3-stage pipeline (size -> partial 64 KB -> full SHA-256)
      *
-     * Progress reflects actual work:
-     * - Directory walk reports indeterminate activity plus real scanned count & bytes discovered.
-     * - Hashing stages report real byte-weighted percentages, active filename, item count, and
-     *   in-file streaming byte updates so large files move the bar smoothly.
+     * Optimizations:
+     * - Drops unique-size entries immediately outside [ScanMode.FULL_HASH] to minimize RAM use.
+     * - Skips redundant per-file canonicalPath syscalls during directory walk.
+     * - Reuses Stage 2 hash directly in Stage 3 for files <= 128 KB (already fully hashed).
+     * - Batches SQLite cache writes and optionally prunes deleted entries on unfiltered full scans.
+     * - Reports live transfer speed (bytes/sec) and ETA during hashing stages.
      */
     fun scan(
         roots: List<File>,
         excludedFolders: List<String> = emptyList(),
         scanMode: ScanMode = ScanMode.MIXED_THREE_STAGE,
         control: HashControl = NoOpHashControl,
+        minFileSizeBytes: Long = 0L,
+        allowedCategories: Set<String> = emptySet(),
+        includeHiddenFolders: Boolean = true,
+        pruneCacheAfterWalk: Boolean = false,
         onProgress: (ScanProgress) -> Unit = {}
     ): ScanResult {
         val normalizedExcluded = excludedFolders
@@ -67,7 +73,8 @@ class DuplicateScanner(
             ScanMode.MIXED_THREE_STAGE -> 3
         }
 
-        val allEntries = mutableListOf<FileEntry>()
+        val trackAllEntries = scanMode == ScanMode.FULL_HASH
+        val allEntries = if (trackAllEntries) mutableListOf<FileEntry>() else null
         val bySize = HashMap<Long, MutableList<FileEntry>>()
         val seenFiles = HashSet<String>()
         val visitedDirs = HashSet<String>()
@@ -84,7 +91,7 @@ class DuplicateScanner(
             }
         }
 
-        // Phase 1: Traverse directories (total file count is unknown, so mark indeterminate)
+        // Phase 1: Traverse directories (indeterminate while discovering total file count)
         for (root in roots) {
             control.checkpoint()
             if (!root.exists() || !root.isDirectory || isSymlink(root)) {
@@ -97,6 +104,11 @@ class DuplicateScanner(
             while (stack.isNotEmpty()) {
                 control.checkpoint()
                 val dir = stack.removeLast()
+                val dirName = dir.name
+                if (!includeHiddenFolders && dir != root && dirName.startsWith(".")) {
+                    skippedCount++
+                    continue
+                }
                 val normalizedDir = normalizePath(dir.absolutePath)
                 if (shouldSkipDirectory(normalizedDir, normalizedExcluded)) {
                     skippedCount++
@@ -133,6 +145,10 @@ class DuplicateScanner(
                         continue
                     }
                     if (child.isDirectory) {
+                        if (!includeHiddenFolders && child.name.startsWith(".")) {
+                            skippedCount++
+                            continue
+                        }
                         val childNorm = normalizePath(child.absolutePath)
                         if (shouldSkipDirectory(childNorm, normalizedExcluded)) {
                             skippedCount++
@@ -141,28 +157,33 @@ class DuplicateScanner(
                         }
                     } else if (child.isFile) {
                         val size = child.length()
-                        if (size <= 0L) {
+                        if (size <= 0L || (minFileSizeBytes > 0L && size < minFileSizeBytes)) {
+                            skippedCount++
+                            continue
+                        }
+                        val name = child.name
+                        val category = FileClassifier.categoryOf(name)
+                        if (allowedCategories.isNotEmpty() && category.id !in allowedCategories) {
                             skippedCount++
                             continue
                         }
                         val absPath = child.absolutePath
-                        val canonicalFile = runCatching { child.canonicalPath }.getOrDefault(absPath)
-                        if (!seenFiles.add(canonicalFile)) continue
+                        if (!seenFiles.add(absPath)) continue
 
                         filesScanned++
                         bytesDiscovered += size
                         val entry = FileEntry(
                             path = absPath,
-                            name = child.name,
+                            name = name,
                             parentPath = child.parent ?: "",
                             size = size,
                             lastModified = child.lastModified(),
-                            category = FileClassifier.categoryOf(child.name),
-                            mimeType = FileClassifier.mimeTypeOf(child.name)
+                            category = category,
+                            mimeType = FileClassifier.mimeTypeOf(name)
                         )
-                        allEntries.add(entry)
+                        allEntries?.add(entry)
                         bySize.getOrPut(size) { mutableListOf() }.add(entry)
-                        if (filesScanned % 25 == 0) {
+                        if (filesScanned % 40 == 0) {
                             emit(
                                 ScanProgress(
                                     state = ScanState.SCANNING,
@@ -183,14 +204,20 @@ class DuplicateScanner(
             }
         }
 
-        // Mode 1: Size only (real bucket grouping progress)
+        if (pruneCacheAfterWalk && minFileSizeBytes <= 0L && allowedCategories.isEmpty() && includeHiddenFolders) {
+            runCatching { cache.pruneMissing(seenFiles) }
+        }
+
+        // Mode 1: Size only
         if (scanMode == ScanMode.SIZE_ONLY) {
             val totalBuckets = bySize.size.coerceAtLeast(1)
-            val buckets = HashMap<String, List<FileEntry>>(bySize.size)
+            val buckets = HashMap<String, List<FileEntry>>()
             var processedBuckets = 0
             for ((sz, list) in bySize.entries) {
                 control.checkpoint()
-                buckets["size:$sz"] = list
+                if (list.size >= 2) {
+                    buckets["size:$sz"] = list
+                }
                 processedBuckets++
                 val pct = ((processedBuckets.toDouble() / totalBuckets) * 100.0).toInt().coerceIn(0, 99)
                 emit(
@@ -214,99 +241,355 @@ class DuplicateScanner(
             return finish(groups, scanMode, filesScanned, skippedCount, 0, bytesDiscovered, stageTotal, ::emit)
         }
 
-        val sizeCandidates = bySize.values.filter { it.size >= 2 }.flatten()
+        // Drop unique-size buckets immediately to free RAM on massive scans
+        val sizeCandidates = mutableListOf<FileEntry>()
+        for (list in bySize.values) {
+            if (list.size >= 2) {
+                sizeCandidates.addAll(list)
+            }
+        }
+        bySize.clear()
+
         if (scanMode != ScanMode.FULL_HASH && sizeCandidates.isEmpty()) {
             return finish(emptyList(), scanMode, filesScanned, skippedCount, 0, bytesDiscovered, stageTotal, ::emit)
         }
 
         var cacheHits = 0
+        cache.beginBatch()
+        try {
+            // Mode 3: Full SHA-256 directly on every file
+            if (scanMode == ScanMode.FULL_HASH) {
+                val targets = allEntries ?: emptyList()
+                if (targets.isEmpty()) {
+                    return finish(emptyList(), scanMode, filesScanned, skippedCount, 0, 0L, stageTotal, ::emit)
+                }
+                val totalBytes = targets.sumOf { it.size }.coerceAtLeast(1L)
+                var processedBytes = 0L
+                val stageStartMs = System.currentTimeMillis()
+                val byFull = HashMap<String, MutableList<FileEntry>>()
 
-        // Mode 3: Full SHA-256 directly on every file (real streaming byte progress 0..99%)
-        if (scanMode == ScanMode.FULL_HASH) {
-            val targets = allEntries
-            if (targets.isEmpty()) {
-                return finish(emptyList(), scanMode, filesScanned, skippedCount, 0, 0L, stageTotal, ::emit)
+                emit(
+                    ScanProgress(
+                        state = ScanState.SCANNING,
+                        stage = ScanStage.FULL_HASH,
+                        filesScanned = filesScanned,
+                        candidatesFound = targets.size,
+                        hashedCount = 0,
+                        hashTotal = targets.size,
+                        bytesProcessed = 0L,
+                        bytesTotal = totalBytes,
+                        stageStep = 2,
+                        stageTotal = stageTotal,
+                        isIndeterminate = false,
+                        skippedCount = skippedCount,
+                        percent = 0
+                    ),
+                    force = true
+                )
+
+                var done = 0
+                for (entry in targets) {
+                    control.checkpoint()
+                    val file = File(entry.path)
+                    if (!file.exists() || !file.canRead() || isSymlink(file)) {
+                        skippedCount++
+                        done++
+                        processedBytes += entry.size
+                        continue
+                    }
+                    val cached = cache.get(entry.path, entry.size, entry.lastModified)
+                    val full = try {
+                        if (cached?.fullHash != null) {
+                            cacheHits++
+                            processedBytes += entry.size
+                            cached.fullHash
+                        } else {
+                            val computed = hasher.fullHash(file, control) { chunk ->
+                                processedBytes += chunk
+                                val pct = ((processedBytes.toDouble() / totalBytes) * 100.0)
+                                    .toInt()
+                                    .coerceIn(0, 99)
+                                val (speed, eta) = computeSpeedEta(processedBytes, totalBytes, stageStartMs)
+                                emit(
+                                    ScanProgress(
+                                        state = ScanState.SCANNING,
+                                        stage = ScanStage.FULL_HASH,
+                                        currentFolder = entry.parentPath,
+                                        currentFile = entry.name,
+                                        filesScanned = filesScanned,
+                                        candidatesFound = targets.size,
+                                        hashedCount = done,
+                                        hashTotal = targets.size,
+                                        bytesProcessed = processedBytes.coerceAtMost(totalBytes),
+                                        bytesTotal = totalBytes,
+                                        stageStep = 2,
+                                        stageTotal = stageTotal,
+                                        isIndeterminate = false,
+                                        speedBytesPerSec = speed,
+                                        etaSeconds = eta,
+                                        cacheHits = cacheHits,
+                                        skippedCount = skippedCount,
+                                        percent = pct
+                                    )
+                                )
+                            }
+                            cache.putFull(entry.path, entry.size, entry.lastModified, cached?.partialHash, computed)
+                            computed
+                        }
+                    } catch (e: ScanCancelledException) {
+                        throw e
+                    } catch (_: Exception) {
+                        skippedCount++
+                        done++
+                        continue
+                    }
+                    done++
+                    val updated = entry.copy(fullHash = full)
+                    byFull.getOrPut(full) { mutableListOf() }.add(updated)
+                    val pct = ((processedBytes.toDouble() / totalBytes) * 100.0).toInt().coerceIn(0, 99)
+                    val (speed, eta) = computeSpeedEta(processedBytes, totalBytes, stageStartMs)
+                    emit(
+                        ScanProgress(
+                            state = ScanState.SCANNING,
+                            stage = ScanStage.FULL_HASH,
+                            currentFolder = entry.parentPath,
+                            currentFile = entry.name,
+                            filesScanned = filesScanned,
+                            candidatesFound = targets.size,
+                            hashedCount = done,
+                            hashTotal = targets.size,
+                            bytesProcessed = processedBytes.coerceAtMost(totalBytes),
+                            bytesTotal = totalBytes,
+                            stageStep = 2,
+                            stageTotal = stageTotal,
+                            isIndeterminate = false,
+                            speedBytesPerSec = speed,
+                            etaSeconds = eta,
+                            cacheHits = cacheHits,
+                            skippedCount = skippedCount,
+                            percent = pct
+                        ),
+                        force = done == targets.size
+                    )
+                }
+                val groups = buildGroups(byFull, ScanMode.FULL_HASH)
+                return finish(groups, scanMode, filesScanned, skippedCount, cacheHits, totalBytes, stageTotal, ::emit)
             }
-            val totalBytes = targets.sumOf { it.size }.coerceAtLeast(1L)
-            var processedBytes = 0L
-            val byFull = HashMap<String, MutableList<FileEntry>>()
+
+            // Stage 2 (used by PARTIAL_HASH and MIXED_THREE_STAGE)
+            val partialTotalBytes = sizeCandidates.sumOf { minOf(it.size, FileHasher.FULL_THRESHOLD) }.coerceAtLeast(1L)
+            var partialProcessedBytes = 0L
+            var partialDone = 0
+            val partialStartMs = System.currentTimeMillis()
+            val byPartial = HashMap<String, MutableList<FileEntry>>()
+            val partialStartPct = 0
+            val partialEndPct = if (scanMode == ScanMode.PARTIAL_HASH) 99 else 35
 
             emit(
                 ScanProgress(
                     state = ScanState.SCANNING,
-                    stage = ScanStage.FULL_HASH,
+                    stage = ScanStage.PARTIAL_HASH,
                     filesScanned = filesScanned,
-                    candidatesFound = targets.size,
+                    candidatesFound = sizeCandidates.size,
                     hashedCount = 0,
-                    hashTotal = targets.size,
+                    hashTotal = sizeCandidates.size,
                     bytesProcessed = 0L,
-                    bytesTotal = totalBytes,
+                    bytesTotal = partialTotalBytes,
                     stageStep = 2,
                     stageTotal = stageTotal,
                     isIndeterminate = false,
+                    cacheHits = cacheHits,
                     skippedCount = skippedCount,
-                    percent = 0
+                    percent = partialStartPct
                 ),
                 force = true
             )
 
-            var done = 0
-            for (entry in targets) {
+            for (entry in sizeCandidates) {
                 control.checkpoint()
+                val weightBytes = minOf(entry.size, FileHasher.FULL_THRESHOLD)
                 val file = File(entry.path)
                 if (!file.exists() || !file.canRead() || isSymlink(file)) {
                     skippedCount++
-                    done++
-                    processedBytes += entry.size
+                    partialDone++
+                    partialProcessedBytes += weightBytes
                     continue
                 }
                 val cached = cache.get(entry.path, entry.size, entry.lastModified)
-                val full = try {
-                    if (cached?.fullHash != null) {
+                val partial = try {
+                    if (cached?.partialHash != null) {
                         cacheHits++
-                        processedBytes += entry.size
-                        cached.fullHash
+                        cached.partialHash
                     } else {
-                        val computed = hasher.fullHash(file, control) { chunk ->
-                            processedBytes += chunk
-                            val pct = ((processedBytes.toDouble() / totalBytes) * 100.0)
-                                .toInt()
-                                .coerceIn(0, 99)
-                            emit(
-                                ScanProgress(
-                                    state = ScanState.SCANNING,
-                                    stage = ScanStage.FULL_HASH,
-                                    currentFolder = entry.parentPath,
-                                    currentFile = entry.name,
-                                    filesScanned = filesScanned,
-                                    candidatesFound = targets.size,
-                                    hashedCount = done,
-                                    hashTotal = targets.size,
-                                    bytesProcessed = processedBytes.coerceAtMost(totalBytes),
-                                    bytesTotal = totalBytes,
-                                    stageStep = 2,
-                                    stageTotal = stageTotal,
-                                    isIndeterminate = false,
-                                    cacheHits = cacheHits,
-                                    skippedCount = skippedCount,
-                                    percent = pct
-                                )
-                            )
+                        val computed = hasher.partialHash(file, control)
+                        if (entry.size <= FileHasher.FULL_THRESHOLD) {
+                            // Files <= 128 KB are already completely hashed in Stage 2!
+                            cache.putFull(entry.path, entry.size, entry.lastModified, computed, computed)
+                        } else {
+                            cache.putPartial(entry.path, entry.size, entry.lastModified, computed)
                         }
-                        cache.putFull(entry.path, entry.size, entry.lastModified, cached?.partialHash, computed)
                         computed
                     }
                 } catch (e: ScanCancelledException) {
                     throw e
                 } catch (_: Exception) {
                     skippedCount++
-                    done++
+                    partialDone++
+                    partialProcessedBytes += weightBytes
                     continue
                 }
-                done++
+
+                partialDone++
+                partialProcessedBytes += weightBytes
+                val updated = if (entry.size <= FileHasher.FULL_THRESHOLD) {
+                    entry.copy(partialHash = partial, fullHash = partial)
+                } else {
+                    entry.copy(partialHash = partial)
+                }
+                byPartial.getOrPut("partial:$partial") { mutableListOf() }.add(updated)
+
+                val ratio = (partialProcessedBytes.toDouble() / partialTotalBytes).coerceIn(0.0, 1.0)
+                val pct = (partialStartPct + ratio * (partialEndPct - partialStartPct)).toInt().coerceIn(partialStartPct, partialEndPct)
+                val (speed, eta) = computeSpeedEta(partialProcessedBytes, partialTotalBytes, partialStartMs)
+                emit(
+                    ScanProgress(
+                        state = ScanState.SCANNING,
+                        stage = ScanStage.PARTIAL_HASH,
+                        currentFolder = entry.parentPath,
+                        currentFile = entry.name,
+                        filesScanned = filesScanned,
+                        candidatesFound = sizeCandidates.size,
+                        hashedCount = partialDone,
+                        hashTotal = sizeCandidates.size,
+                        bytesProcessed = partialProcessedBytes.coerceAtMost(partialTotalBytes),
+                        bytesTotal = partialTotalBytes,
+                        stageStep = 2,
+                        stageTotal = stageTotal,
+                        isIndeterminate = false,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        cacheHits = cacheHits,
+                        skippedCount = skippedCount,
+                        percent = pct
+                    ),
+                    force = partialDone == sizeCandidates.size
+                )
+            }
+
+            if (scanMode == ScanMode.PARTIAL_HASH) {
+                val groups = buildGroups(byPartial, ScanMode.PARTIAL_HASH)
+                return finish(groups, scanMode, filesScanned, skippedCount, cacheHits, partialTotalBytes, stageTotal, ::emit)
+            }
+
+            // Stage 3 (MIXED_THREE_STAGE): reuse Stage 2 full hash for <= 128 KB files!
+            val partialCandidates = mutableListOf<FileEntry>()
+            for (list in byPartial.values) {
+                if (list.size >= 2) {
+                    partialCandidates.addAll(list)
+                }
+            }
+            byPartial.clear()
+
+            if (partialCandidates.isEmpty()) {
+                return finish(emptyList(), scanMode, filesScanned, skippedCount, cacheHits, partialTotalBytes, stageTotal, ::emit)
+            }
+
+            val fullTotalBytes = partialCandidates.sumOf { it.size }.coerceAtLeast(1L)
+            var fullProcessedBytes = 0L
+            var fullDone = 0
+            val fullStartMs = System.currentTimeMillis()
+            val byFull = HashMap<String, MutableList<FileEntry>>()
+            val fullStartPct = 35
+            val fullEndPct = 99
+
+            emit(
+                ScanProgress(
+                    state = ScanState.SCANNING,
+                    stage = ScanStage.FULL_HASH,
+                    filesScanned = filesScanned,
+                    candidatesFound = partialCandidates.size,
+                    hashedCount = 0,
+                    hashTotal = partialCandidates.size,
+                    bytesProcessed = 0L,
+                    bytesTotal = fullTotalBytes,
+                    stageStep = 3,
+                    stageTotal = stageTotal,
+                    isIndeterminate = false,
+                    cacheHits = cacheHits,
+                    skippedCount = skippedCount,
+                    percent = fullStartPct
+                ),
+                force = true
+            )
+
+            for (entry in partialCandidates) {
+                control.checkpoint()
+                val full = if (entry.size <= FileHasher.FULL_THRESHOLD && entry.fullHash != null) {
+                    // Already hashed completely in Stage 2 — zero extra disk read!
+                    fullProcessedBytes += entry.size
+                    entry.fullHash
+                } else {
+                    val file = File(entry.path)
+                    if (!file.exists() || !file.canRead() || isSymlink(file)) {
+                        skippedCount++
+                        fullDone++
+                        fullProcessedBytes += entry.size
+                        continue
+                    }
+                    val cached = cache.get(entry.path, entry.size, entry.lastModified)
+                    try {
+                        if (cached?.fullHash != null) {
+                            cacheHits++
+                            fullProcessedBytes += entry.size
+                            cached.fullHash
+                        } else {
+                            val computed = hasher.fullHash(file, control) { chunk ->
+                                fullProcessedBytes += chunk
+                                val ratio = (fullProcessedBytes.toDouble() / fullTotalBytes).coerceIn(0.0, 1.0)
+                                val pct = (fullStartPct + ratio * (fullEndPct - fullStartPct)).toInt().coerceIn(fullStartPct, fullEndPct)
+                                val (speed, eta) = computeSpeedEta(fullProcessedBytes, fullTotalBytes, fullStartMs)
+                                emit(
+                                    ScanProgress(
+                                        state = ScanState.SCANNING,
+                                        stage = ScanStage.FULL_HASH,
+                                        currentFolder = entry.parentPath,
+                                        currentFile = entry.name,
+                                        filesScanned = filesScanned,
+                                        candidatesFound = partialCandidates.size,
+                                        hashedCount = fullDone,
+                                        hashTotal = partialCandidates.size,
+                                        bytesProcessed = fullProcessedBytes.coerceAtMost(fullTotalBytes),
+                                        bytesTotal = fullTotalBytes,
+                                        stageStep = 3,
+                                        stageTotal = stageTotal,
+                                        isIndeterminate = false,
+                                        speedBytesPerSec = speed,
+                                        etaSeconds = eta,
+                                        cacheHits = cacheHits,
+                                        skippedCount = skippedCount,
+                                        percent = pct
+                                    )
+                                )
+                            }
+                            cache.putFull(entry.path, entry.size, entry.lastModified, entry.partialHash, computed)
+                            computed
+                        }
+                    } catch (e: ScanCancelledException) {
+                        throw e
+                    } catch (_: Exception) {
+                        skippedCount++
+                        fullDone++
+                        continue
+                    }
+                }
+
+                fullDone++
                 val updated = entry.copy(fullHash = full)
                 byFull.getOrPut(full) { mutableListOf() }.add(updated)
-                val pct = ((processedBytes.toDouble() / totalBytes) * 100.0).toInt().coerceIn(0, 99)
+
+                val ratio = (fullProcessedBytes.toDouble() / fullTotalBytes).coerceIn(0.0, 1.0)
+                val pct = (fullStartPct + ratio * (fullEndPct - fullStartPct)).toInt().coerceIn(fullStartPct, fullEndPct)
+                val (speed, eta) = computeSpeedEta(fullProcessedBytes, fullTotalBytes, fullStartMs)
                 emit(
                     ScanProgress(
                         state = ScanState.SCANNING,
@@ -314,234 +597,43 @@ class DuplicateScanner(
                         currentFolder = entry.parentPath,
                         currentFile = entry.name,
                         filesScanned = filesScanned,
-                        candidatesFound = targets.size,
-                        hashedCount = done,
-                        hashTotal = targets.size,
-                        bytesProcessed = processedBytes.coerceAtMost(totalBytes),
-                        bytesTotal = totalBytes,
-                        stageStep = 2,
+                        candidatesFound = partialCandidates.size,
+                        hashedCount = fullDone,
+                        hashTotal = partialCandidates.size,
+                        bytesProcessed = fullProcessedBytes.coerceAtMost(fullTotalBytes),
+                        bytesTotal = fullTotalBytes,
+                        stageStep = 3,
                         stageTotal = stageTotal,
                         isIndeterminate = false,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
                         cacheHits = cacheHits,
                         skippedCount = skippedCount,
                         percent = pct
                     ),
-                    force = done == targets.size
+                    force = fullDone == partialCandidates.size
                 )
             }
-            val groups = buildGroups(byFull, ScanMode.FULL_HASH)
-            return finish(groups, scanMode, filesScanned, skippedCount, cacheHits, totalBytes, stageTotal, ::emit)
+
+            val groups = buildGroups(byFull, ScanMode.MIXED_THREE_STAGE)
+            return finish(groups, scanMode, filesScanned, skippedCount, cacheHits, fullTotalBytes, stageTotal, ::emit)
+        } finally {
+            runCatching { cache.flushBatch() }
         }
+    }
 
-        // Stage 2 (used by PARTIAL_HASH and MIXED_THREE_STAGE)
-        val partialTotalBytes = sizeCandidates.sumOf { minOf(it.size, FileHasher.FULL_THRESHOLD) }.coerceAtLeast(1L)
-        var partialProcessedBytes = 0L
-        var partialDone = 0
-        val byPartial = HashMap<String, MutableList<FileEntry>>()
-        val partialStartPct = 0
-        val partialEndPct = if (scanMode == ScanMode.PARTIAL_HASH) 99 else 35
-
-        emit(
-            ScanProgress(
-                state = ScanState.SCANNING,
-                stage = ScanStage.PARTIAL_HASH,
-                filesScanned = filesScanned,
-                candidatesFound = sizeCandidates.size,
-                hashedCount = 0,
-                hashTotal = sizeCandidates.size,
-                bytesProcessed = 0L,
-                bytesTotal = partialTotalBytes,
-                stageStep = 2,
-                stageTotal = stageTotal,
-                isIndeterminate = false,
-                cacheHits = cacheHits,
-                skippedCount = skippedCount,
-                percent = partialStartPct
-            ),
-            force = true
-        )
-
-        for (entry in sizeCandidates) {
-            control.checkpoint()
-            val weightBytes = minOf(entry.size, FileHasher.FULL_THRESHOLD)
-            val file = File(entry.path)
-            if (!file.exists() || !file.canRead() || isSymlink(file)) {
-                skippedCount++
-                partialDone++
-                partialProcessedBytes += weightBytes
-                continue
-            }
-            val cached = cache.get(entry.path, entry.size, entry.lastModified)
-            val partial = try {
-                if (cached?.partialHash != null) {
-                    cacheHits++
-                    cached.partialHash
-                } else {
-                    val computed = hasher.partialHash(file, control)
-                    cache.putPartial(entry.path, entry.size, entry.lastModified, computed)
-                    computed
-                }
-            } catch (e: ScanCancelledException) {
-                throw e
-            } catch (_: Exception) {
-                skippedCount++
-                partialDone++
-                partialProcessedBytes += weightBytes
-                continue
-            }
-
-            partialDone++
-            partialProcessedBytes += weightBytes
-            val updated = entry.copy(partialHash = partial)
-            byPartial.getOrPut("partial:$partial") { mutableListOf() }.add(updated)
-
-            val ratio = (partialProcessedBytes.toDouble() / partialTotalBytes).coerceIn(0.0, 1.0)
-            val pct = (partialStartPct + ratio * (partialEndPct - partialStartPct)).toInt().coerceIn(partialStartPct, partialEndPct)
-            emit(
-                ScanProgress(
-                    state = ScanState.SCANNING,
-                    stage = ScanStage.PARTIAL_HASH,
-                    currentFolder = entry.parentPath,
-                    currentFile = entry.name,
-                    filesScanned = filesScanned,
-                    candidatesFound = sizeCandidates.size,
-                    hashedCount = partialDone,
-                    hashTotal = sizeCandidates.size,
-                    bytesProcessed = partialProcessedBytes.coerceAtMost(partialTotalBytes),
-                    bytesTotal = partialTotalBytes,
-                    stageStep = 2,
-                    stageTotal = stageTotal,
-                    isIndeterminate = false,
-                    cacheHits = cacheHits,
-                    skippedCount = skippedCount,
-                    percent = pct
-                ),
-                force = partialDone == sizeCandidates.size
-            )
-        }
-
-        // Mode 2: Partial hash only
-        if (scanMode == ScanMode.PARTIAL_HASH) {
-            val groups = buildGroups(byPartial, ScanMode.PARTIAL_HASH)
-            return finish(groups, scanMode, filesScanned, skippedCount, cacheHits, partialTotalBytes, stageTotal, ::emit)
-        }
-
-        // Mode 4 (Mixed 3-stage): Stage 3 full SHA-256 verification on partial matches (real streaming bytes 35..99%)
-        val partialCandidates = byPartial.values.filter { it.size >= 2 }.flatten()
-        if (partialCandidates.isEmpty()) {
-            return finish(emptyList(), scanMode, filesScanned, skippedCount, cacheHits, partialTotalBytes, stageTotal, ::emit)
-        }
-
-        val fullTotalBytes = partialCandidates.sumOf { it.size }.coerceAtLeast(1L)
-        var fullProcessedBytes = 0L
-        var fullDone = 0
-        val byFull = HashMap<String, MutableList<FileEntry>>()
-        val fullStartPct = 35
-        val fullEndPct = 99
-
-        emit(
-            ScanProgress(
-                state = ScanState.SCANNING,
-                stage = ScanStage.FULL_HASH,
-                filesScanned = filesScanned,
-                candidatesFound = partialCandidates.size,
-                hashedCount = 0,
-                hashTotal = partialCandidates.size,
-                bytesProcessed = 0L,
-                bytesTotal = fullTotalBytes,
-                stageStep = 3,
-                stageTotal = stageTotal,
-                isIndeterminate = false,
-                cacheHits = cacheHits,
-                skippedCount = skippedCount,
-                percent = fullStartPct
-            ),
-            force = true
-        )
-
-        for (entry in partialCandidates) {
-            control.checkpoint()
-            val file = File(entry.path)
-            if (!file.exists() || !file.canRead() || isSymlink(file)) {
-                skippedCount++
-                fullDone++
-                fullProcessedBytes += entry.size
-                continue
-            }
-            val cached = cache.get(entry.path, entry.size, entry.lastModified)
-            val full = try {
-                if (cached?.fullHash != null) {
-                    cacheHits++
-                    fullProcessedBytes += entry.size
-                    cached.fullHash
-                } else {
-                    val computed = hasher.fullHash(file, control) { chunk ->
-                        fullProcessedBytes += chunk
-                        val ratio = (fullProcessedBytes.toDouble() / fullTotalBytes).coerceIn(0.0, 1.0)
-                        val pct = (fullStartPct + ratio * (fullEndPct - fullStartPct)).toInt().coerceIn(fullStartPct, fullEndPct)
-                        emit(
-                            ScanProgress(
-                                state = ScanState.SCANNING,
-                                stage = ScanStage.FULL_HASH,
-                                currentFolder = entry.parentPath,
-                                currentFile = entry.name,
-                                filesScanned = filesScanned,
-                                candidatesFound = partialCandidates.size,
-                                hashedCount = fullDone,
-                                hashTotal = partialCandidates.size,
-                                bytesProcessed = fullProcessedBytes.coerceAtMost(fullTotalBytes),
-                                bytesTotal = fullTotalBytes,
-                                stageStep = 3,
-                                stageTotal = stageTotal,
-                                isIndeterminate = false,
-                                cacheHits = cacheHits,
-                                skippedCount = skippedCount,
-                                percent = pct
-                            )
-                        )
-                    }
-                    cache.putFull(entry.path, entry.size, entry.lastModified, entry.partialHash, computed)
-                    computed
-                }
-            } catch (e: ScanCancelledException) {
-                throw e
-            } catch (_: Exception) {
-                skippedCount++
-                fullDone++
-                continue
-            }
-
-            fullDone++
-            val updated = entry.copy(fullHash = full)
-            byFull.getOrPut(full) { mutableListOf() }.add(updated)
-
-            val ratio = (fullProcessedBytes.toDouble() / fullTotalBytes).coerceIn(0.0, 1.0)
-            val pct = (fullStartPct + ratio * (fullEndPct - fullStartPct)).toInt().coerceIn(fullStartPct, fullEndPct)
-            emit(
-                ScanProgress(
-                    state = ScanState.SCANNING,
-                    stage = ScanStage.FULL_HASH,
-                    currentFolder = entry.parentPath,
-                    currentFile = entry.name,
-                    filesScanned = filesScanned,
-                    candidatesFound = partialCandidates.size,
-                    hashedCount = fullDone,
-                    hashTotal = partialCandidates.size,
-                    bytesProcessed = fullProcessedBytes.coerceAtMost(fullTotalBytes),
-                    bytesTotal = fullTotalBytes,
-                    stageStep = 3,
-                    stageTotal = stageTotal,
-                    isIndeterminate = false,
-                    cacheHits = cacheHits,
-                    skippedCount = skippedCount,
-                    percent = pct
-                ),
-                force = fullDone == partialCandidates.size
-            )
-        }
-
-        val groups = buildGroups(byFull, ScanMode.MIXED_THREE_STAGE)
-        return finish(groups, scanMode, filesScanned, skippedCount, cacheHits, fullTotalBytes, stageTotal, ::emit)
+    private fun computeSpeedEta(
+        bytesDone: Long,
+        totalBytes: Long,
+        startMs: Long
+    ): Pair<Long, Long> {
+        val elapsedMs = System.currentTimeMillis() - startMs
+        if (elapsedMs < 250L || bytesDone <= 0L) return 0L to -1L
+        val speed = (bytesDone * 1000L) / elapsedMs
+        if (speed <= 0L) return 0L to -1L
+        val remaining = (totalBytes - bytesDone).coerceAtLeast(0L)
+        val eta = remaining / speed
+        return speed to eta
     }
 
     private fun buildGroups(
@@ -591,6 +683,8 @@ class DuplicateScanner(
                 stageStep = stageTotal,
                 stageTotal = stageTotal,
                 isIndeterminate = false,
+                speedBytesPerSec = 0L,
+                etaSeconds = 0L,
                 groupCount = groups.size,
                 totalWastedBytes = totalWasted,
                 cacheHits = cacheHits,

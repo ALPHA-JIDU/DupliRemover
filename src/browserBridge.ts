@@ -140,6 +140,11 @@ export class BrowserPreviewBridge {
   private themeMode = 'system';
   private excludedFolders: string[] = [];
   private selectedFolders: string[] = [];
+  private minFileSizeBytes = 0;
+  private scanCategories: string[] = [];
+  private includeHiddenFolders = true;
+  private autoExpireBin = false;
+  private keepScreenOn = false;
   private favoriteFiles: PreviewFavoriteFile[] = readStored<PreviewFavoriteFile[]>(FAV_FILES_KEY, []);
   private favoriteFolders: string[] = readStored<string[]>(FAV_FOLDERS_KEY, []);
   private loadedFiles: RealEntry[] = [];
@@ -163,6 +168,8 @@ export class BrowserPreviewBridge {
     hashTotal: 0,
     bytesProcessed: 0,
     bytesTotal: 0,
+    speedBytesPerSec: 0,
+    etaSeconds: -1,
     stageStep: 1,
     stageTotal: 3,
     isIndeterminate: false,
@@ -244,6 +251,8 @@ export class BrowserPreviewBridge {
       hashTotal: 0,
       bytesProcessed: 0,
       bytesTotal: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: -1,
       stageStep: 1,
       stageTotal: 3,
       isIndeterminate: false,
@@ -332,7 +341,14 @@ export class BrowserPreviewBridge {
     let cacheHits = 0;
 
     try {
+      const allowedCats = new Set(this.scanCategories);
       const activeFiles = this.loadedFiles.filter((entry) => {
+        if (this.minFileSizeBytes > 0 && entry.size < this.minFileSizeBytes) return false;
+        if (allowedCats.size > 0 && !allowedCats.has(entry.category)) return false;
+        if (!this.includeHiddenFolders) {
+          const segments = entry.parentPath.split('/').filter(Boolean);
+          if (segments.some((s) => s.startsWith('.'))) return false;
+        }
         const norm = entry.parentPath.toLowerCase();
         return !this.excludedFolders.some((ex) => {
           const exLower = ex.toLowerCase().replace(/\/+$/, '');
@@ -342,6 +358,13 @@ export class BrowserPreviewBridge {
 
       const skippedCount = this.loadedFiles.length - activeFiles.length;
       const totalActiveBytes = activeFiles.reduce((s, f) => s + f.size, 0);
+      const calcRate = (doneBytes: number, totalBytes: number, startedMs: number) => {
+        const elapsedSec = Math.max(0.05, (performance.now() - startedMs) / 1000);
+        const speed = Math.round(doneBytes / elapsedSec);
+        const remaining = Math.max(0, totalBytes - doneBytes);
+        const eta = speed > 0 ? Math.max(0, Math.round(remaining / speed)) : -1;
+        return { speedBytesPerSec: speed, etaSeconds: eta };
+      };
 
       this.progress = {
         state: 'scanning',
@@ -357,6 +380,8 @@ export class BrowserPreviewBridge {
         hashTotal: 0,
         bytesProcessed: 0,
         bytesTotal: totalActiveBytes,
+        speedBytesPerSec: 0,
+        etaSeconds: -1,
         stageStep: 1,
         stageTotal,
         isIndeterminate: true,
@@ -426,6 +451,7 @@ export class BrowserPreviewBridge {
       } else if (scanMode === 'full_hash') {
         const byFull = new Map<string, RealEntry[]>();
         const totalBytes = Math.max(1, totalActiveBytes);
+        const stageStartMs = performance.now();
         let bytesProcessed = 0;
         for (let i = 0; i < activeFiles.length; i++) {
           await this.checkpoint();
@@ -443,6 +469,7 @@ export class BrowserPreviewBridge {
             hashTotal: activeFiles.length,
             bytesProcessed,
             bytesTotal: totalActiveBytes,
+            ...calcRate(bytesProcessed, totalActiveBytes, stageStartMs),
             stageStep: 2,
             stageTotal,
             isIndeterminate: false,
@@ -469,6 +496,7 @@ export class BrowserPreviewBridge {
             ...this.progress,
             hashedCount: i + 1,
             bytesProcessed,
+            ...calcRate(bytesProcessed, totalActiveBytes, stageStartMs),
             cacheHits,
             percent: Math.min(99, Math.round((bytesProcessed / totalBytes) * 99)),
           };
@@ -476,11 +504,21 @@ export class BrowserPreviewBridge {
         }
         this.groups = this.buildGroups(byFull, 'full_hash');
       } else {
-        // Stage 2 (used by partial_hash and mixed)
-        const sizeCandidates = Array.from(bySize.values()).filter((list) => list.length >= 2).flat();
+        // Stage 2 (used by partial_hash and mixed); drop unique-size buckets immediately
+        const sizeCandidates: RealEntry[] = [];
+        for (const [sz, list] of bySize.entries()) {
+          if (list.length >= 2) {
+            sizeCandidates.push(...list);
+          } else {
+            bySize.delete(sz);
+          }
+        }
+        bySize.clear();
+
         const byPartial = new Map<string, RealEntry[]>();
         const partialTotalBytes = sizeCandidates.reduce((s, f) => s + Math.min(f.size, FULL_THRESHOLD), 0);
         const partialTotalDenom = Math.max(1, partialTotalBytes);
+        const partialStartMs = performance.now();
         const stageEndPct = scanMode === 'partial_hash' ? 99 : 35;
         let partialBytesDone = 0;
 
@@ -502,6 +540,7 @@ export class BrowserPreviewBridge {
             hashTotal: sizeCandidates.length,
             bytesProcessed: partialBytesDone,
             bytesTotal: partialTotalBytes,
+            ...calcRate(partialBytesDone, partialTotalBytes, partialStartMs),
             stageStep: 2,
             stageTotal,
             isIndeterminate: false,
@@ -516,7 +555,15 @@ export class BrowserPreviewBridge {
             pHash = cached.partial;
           } else {
             pHash = await partialHash(entry.fileObj);
-            this.cache.set(key, { ...cached, partial: pHash });
+            if (entry.size <= FULL_THRESHOLD) {
+              // Small file: Stage 2 already read the entire file
+              this.cache.set(key, { ...cached, partial: pHash, full: pHash });
+            } else {
+              this.cache.set(key, { ...cached, partial: pHash });
+            }
+          }
+          if (entry.size <= FULL_THRESHOLD && !entry.fullHash) {
+            entry.fullHash = pHash;
           }
           partialBytesDone += weight;
           entry.partialHash = pHash;
@@ -529,6 +576,7 @@ export class BrowserPreviewBridge {
             ...this.progress,
             hashedCount: i + 1,
             bytesProcessed: partialBytesDone,
+            ...calcRate(partialBytesDone, partialTotalBytes, partialStartMs),
             cacheHits,
             percent: Math.min(stageEndPct, Math.round((partialBytesDone / partialTotalDenom) * stageEndPct)),
           };
@@ -539,9 +587,11 @@ export class BrowserPreviewBridge {
           this.groups = this.buildGroups(byPartial, 'partial_hash');
         } else {
           const partialCandidates = Array.from(byPartial.values()).filter((list) => list.length >= 2).flat();
+          byPartial.clear();
           const byFull = new Map<string, RealEntry[]>();
           const fullTotalBytes = partialCandidates.reduce((s, f) => s + f.size, 0);
           const fullTotalDenom = Math.max(1, fullTotalBytes);
+          const fullStartMs = performance.now();
           let fullBytesDone = 0;
 
           for (let i = 0; i < partialCandidates.length; i++) {
@@ -561,6 +611,7 @@ export class BrowserPreviewBridge {
               hashTotal: partialCandidates.length,
               bytesProcessed: fullBytesDone,
               bytesTotal: fullTotalBytes,
+              ...calcRate(fullBytesDone, fullTotalBytes, fullStartMs),
               stageStep: 3,
               stageTotal: 3,
               isIndeterminate: false,
@@ -570,7 +621,10 @@ export class BrowserPreviewBridge {
             this.dispatch('scanProgress', this.progress);
 
             let fHash: string;
-            if (cached?.full) {
+            if (entry.size <= FULL_THRESHOLD && entry.partialHash) {
+              // Reuse Stage 2 full-file hash directly
+              fHash = entry.partialHash;
+            } else if (cached?.full) {
               cacheHits++;
               fHash = cached.full;
             } else {
@@ -587,6 +641,7 @@ export class BrowserPreviewBridge {
               ...this.progress,
               hashedCount: i + 1,
               bytesProcessed: fullBytesDone,
+              ...calcRate(fullBytesDone, fullTotalBytes, fullStartMs),
               cacheHits,
               percent: Math.min(99, 35 + Math.round((fullBytesDone / fullTotalDenom) * 64)),
             };
@@ -608,6 +663,8 @@ export class BrowserPreviewBridge {
         currentFile: '',
         stageStep: stageTotal,
         stageTotal,
+        speedBytesPerSec: 0,
+        etaSeconds: -1,
         isIndeterminate: false,
         groupCount: this.groups.length,
         totalWastedBytes,
@@ -638,6 +695,12 @@ export class BrowserPreviewBridge {
         volumes: this.volumes(),
         excludedFolders: this.excludedFolders,
         selectedFolders: this.selectedFolders,
+        minFileSizeBytes: this.minFileSizeBytes,
+        scanCategories: this.scanCategories,
+        includeHiddenFolders: this.includeHiddenFolders,
+        autoExpireBin: this.autoExpireBin,
+        keepScreenOn: this.keepScreenOn,
+        quickFolders: this.buildQuickFolders(),
         favoriteFolders: this.favoriteFolders,
         favoriteFilesCount: this.favoriteFiles.length,
         hasResults: this.groups.length > 0,
@@ -692,12 +755,53 @@ export class BrowserPreviewBridge {
       },
       getScanProgress: () => JSON.stringify(this.progress),
       getGroupsPage: (filter: string, sortBy: string, offset: number, limit: number) => {
+        return this.api().getGroupsPageFiltered(filter, sortBy, '', '', offset, limit);
+      },
+      getGroupsPageFiltered: (
+        filter: string,
+        sortBy: string,
+        searchQuery: string,
+        folderFilter: string,
+        offset: number,
+        limit: number,
+      ) => {
         const favPaths = new Set(this.favoriteFiles.map((f) => f.path));
-        const filtered = !filter || filter === 'all'
+        const q = (searchQuery || '').trim().toLowerCase();
+        const folderNorm = (folderFilter || '').trim().replace(/\/+$/, '').toLowerCase();
+
+        const folderWasted = new Map<string, number>();
+        for (const g of this.groups) {
+          const seenParents = new Set<string>();
+          for (const f of g.files) {
+            if (!seenParents.has(f.parentPath)) {
+              seenParents.add(f.parentPath);
+              folderWasted.set(f.parentPath, (folderWasted.get(f.parentPath) || 0) + g.wastedBytes);
+            }
+          }
+        }
+        const availableFolders = Array.from(folderWasted.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 30)
+          .map(([p]) => p);
+
+        const baseFiltered = !filter || filter === 'all'
           ? this.groups
           : filter === 'favorites'
             ? this.groups.filter((g) => g.files.some((f) => favPaths.has(f.path)))
             : this.groups.filter((g) => g.category === filter);
+
+        const filtered = baseFiltered.filter((g) => {
+          if (q && !g.files.some((f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q))) {
+            return false;
+          }
+          if (folderNorm && !g.files.some((f) => {
+            const p = f.parentPath.toLowerCase();
+            return p === folderNorm || p.startsWith(folderNorm + '/');
+          })) {
+            return false;
+          }
+          return true;
+        });
 
         const sorted = [...filtered].sort((a, b) => {
           if (sortBy === 'size') return b.size - a.size;
@@ -719,6 +823,7 @@ export class BrowserPreviewBridge {
           totalGroups: filtered.length,
           totalWastedBytes: filtered.reduce((s, g) => s + g.wastedBytes, 0),
           categoryCounts: counts,
+          availableFolders,
           offset,
           hasMore: offset + slice.length < filtered.length,
           groups: slice.map((g, idx) => ({
@@ -944,6 +1049,30 @@ export class BrowserPreviewBridge {
       setSelectedFolders: (pathsJson: string) => {
         this.selectedFolders = JSON.parse(pathsJson || '[]');
       },
+      getQuickFolders: () => JSON.stringify(this.buildQuickFolders()),
+      setMinFileSizeBytes: (bytes: number) => {
+        this.minFileSizeBytes = Math.max(0, Number(bytes) || 0);
+      },
+      setScanCategories: (categoriesJson: string) => {
+        try {
+          const parsed = JSON.parse(categoriesJson || '[]');
+          this.scanCategories = Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch {
+          this.scanCategories = [];
+        }
+      },
+      setIncludeHiddenFolders: (enabled: boolean) => {
+        this.includeHiddenFolders = Boolean(enabled);
+      },
+      setAutoExpireBin: (enabled: boolean) => {
+        this.autoExpireBin = Boolean(enabled);
+      },
+      setKeepScreenOn: (enabled: boolean) => {
+        this.keepScreenOn = Boolean(enabled);
+      },
+      playMediaNative: (path: string) => {
+        this.api().openFile(path);
+      },
       setThemeMode: (mode: string) => {
         this.themeMode = mode;
         this.events.onThemeChange?.(mode);
@@ -954,5 +1083,17 @@ export class BrowserPreviewBridge {
         return n;
       },
     };
+  }
+
+  private buildQuickFolders(): Array<{ label: string; path: string }> {
+    const names = new Map<string, string>();
+    for (const f of this.loadedFiles) {
+      if (f.parentPath && !names.has(f.parentPath)) {
+        const segs = f.parentPath.split('/').filter(Boolean);
+        names.set(f.parentPath, segs[segs.length - 1] || f.parentPath);
+      }
+      if (names.size >= 6) break;
+    }
+    return Array.from(names.entries()).map(([path, label]) => ({ label, path }));
   }
 }

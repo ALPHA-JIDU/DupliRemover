@@ -55,7 +55,34 @@
           </div>
           <div class="surface-card surface-card-compact">
             <div class="meta-text" id="scan-scope-desc">All storage</div>
+            <div id="quick-folders-strip" class="preset-strip hidden" aria-label="Quick folders"></div>
             <div id="selected-folders-list" class="folder-list hidden"></div>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-header">
+            <h2 class="heading-md">Filters</h2>
+            <select id="scan-min-size" class="select-input select-input-sm" aria-label="Minimum file size">
+              <option value="0">Any size</option>
+              <option value="10240">≥ 10 KB</option>
+              <option value="102400">≥ 100 KB</option>
+              <option value="1048576">≥ 1 MB</option>
+              <option value="10485760">≥ 10 MB</option>
+            </select>
+          </div>
+          <div class="surface-card surface-card-compact">
+            <div id="scan-categories-strip" class="preset-strip" aria-label="File types to scan">
+              <button class="chip-btn chip-btn-sm" data-scan-cat="photos" type="button">Photos</button>
+              <button class="chip-btn chip-btn-sm" data-scan-cat="videos" type="button">Videos</button>
+              <button class="chip-btn chip-btn-sm" data-scan-cat="audio" type="button">Audio</button>
+              <button class="chip-btn chip-btn-sm" data-scan-cat="documents" type="button">Docs</button>
+              <button class="chip-btn chip-btn-sm" data-scan-cat="apks" type="button">APKs</button>
+            </div>
+            <label class="toggle-inline">
+              <input type="checkbox" id="toggle-scan-hidden" checked />
+              <span>Include hidden folders</span>
+            </label>
           </div>
         </div>
 
@@ -163,6 +190,16 @@
           </div>
         </div>
 
+        <div class="results-search-row">
+          <div class="search-field">
+            <input id="results-search-input" class="search-input" type="search" placeholder="Search name or path" autocomplete="off" />
+            <button id="results-search-clear" class="search-clear hidden" type="button" aria-label="Clear search">×</button>
+          </div>
+          <select id="results-folder-filter" class="select-input select-input-sm folder-filter-select" aria-label="Filter by folder">
+            <option value="">All folders</option>
+          </select>
+        </div>
+
         <div class="filter-strip" id="filter-strip" role="tablist" aria-label="Filter by file type"></div>
 
         <div class="auto-select-bar" aria-label="Auto-select helpers">
@@ -213,6 +250,7 @@
           <button id="btn-empty-bin" class="text-btn text-danger" type="button">Empty bin</button>
         </div>
 
+        <div id="bin-size-warning" class="notice-box hidden" role="status"></div>
         <div id="bin-feedback-banner" class="notice-box hidden" role="status"></div>
 
         <div id="bin-empty" class="empty-state">
@@ -243,6 +281,24 @@
           <div class="surface-card surface-card-compact">
             <div id="excluded-empty" class="meta-text">None</div>
             <div id="excluded-list" class="folder-list hidden"></div>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h2 class="heading-md">Options</h2>
+          <div class="surface-card surface-card-compact toggle-list">
+            <label class="toggle-row">
+              <span>Keep screen on while scanning</span>
+              <input type="checkbox" id="toggle-keep-screen-on" />
+            </label>
+            <label class="toggle-row">
+              <span>Auto-delete bin after 30 days</span>
+              <input type="checkbox" id="toggle-auto-expire-bin" />
+            </label>
+            <label class="toggle-row">
+              <span>Include hidden folders</span>
+              <input type="checkbox" id="toggle-settings-hidden" checked />
+            </label>
           </div>
         </div>
 
@@ -330,6 +386,11 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
+      </div>
+      <div id="preview-copy-nav" class="preview-copy-nav hidden">
+        <button id="preview-prev-copy" class="chip-btn chip-btn-sm" type="button" aria-label="Previous copy">‹ Prev</button>
+        <span id="preview-copy-label" class="meta-text tabular">Copy 1 of 2</span>
+        <button id="preview-next-copy" class="chip-btn chip-btn-sm" type="button" aria-label="Next copy">Next ›</button>
       </div>
       <div id="preview-body" class="preview-body"></div>
       <div id="preview-meta" class="preview-meta"></div>

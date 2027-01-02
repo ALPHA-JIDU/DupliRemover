@@ -17,6 +17,8 @@ interface HashCache {
     fun get(path: String, size: Long, lastModified: Long): CachedHashRecord?
     fun putPartial(path: String, size: Long, lastModified: Long, partialHash: String)
     fun putFull(path: String, size: Long, lastModified: Long, partialHash: String?, fullHash: String)
+    fun beginBatch() {}
+    fun flushBatch() {}
     fun remove(path: String)
     fun pruneMissing(existingPaths: Set<String>)
     fun clear()
@@ -71,15 +73,24 @@ class InMemoryHashCache : HashCache {
 class SqliteHashCache(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION), HashCache {
 
+    private var inBatch = false
+    private var pendingWrites = 0
+
     companion object {
         private const val DB_NAME = "hash_cache.db"
         private const val DB_VERSION = 1
+        private const val BATCH_COMMIT_SIZE = 100
         private const val TABLE = "hashes"
         private const val COL_PATH = "path"
         private const val COL_SIZE = "size"
         private const val COL_MODIFIED = "last_modified"
         private const val COL_PARTIAL = "partial_hash"
         private const val COL_FULL = "full_hash"
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.enableWriteAheadLogging() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -99,6 +110,39 @@ class SqliteHashCache(context: Context) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         db.execSQL("DROP TABLE IF EXISTS $TABLE")
         onCreate(db)
+    }
+
+    override fun beginBatch() {
+        if (!inBatch) {
+            writableDatabase.beginTransactionNonExclusive()
+            inBatch = true
+            pendingWrites = 0
+        }
+    }
+
+    override fun flushBatch() {
+        if (inBatch) {
+            val db = writableDatabase
+            try {
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+                inBatch = false
+                pendingWrites = 0
+            }
+        }
+    }
+
+    private fun recordBatchWrite() {
+        if (!inBatch) return
+        pendingWrites++
+        if (pendingWrites >= BATCH_COMMIT_SIZE) {
+            val db = writableDatabase
+            db.setTransactionSuccessful()
+            db.endTransaction()
+            db.beginTransactionNonExclusive()
+            pendingWrites = 0
+        }
     }
 
     override fun get(path: String, size: Long, lastModified: Long): CachedHashRecord? {
@@ -123,6 +167,7 @@ class SqliteHashCache(context: Context) :
             put(COL_FULL, existing?.fullHash)
         }
         writableDatabase.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        recordBatchWrite()
     }
 
     override fun putFull(
@@ -141,6 +186,7 @@ class SqliteHashCache(context: Context) :
             put(COL_FULL, fullHash)
         }
         writableDatabase.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        recordBatchWrite()
     }
 
     override fun remove(path: String) {
@@ -148,6 +194,7 @@ class SqliteHashCache(context: Context) :
     }
 
     override fun pruneMissing(existingPaths: Set<String>) {
+        flushBatch()
         val toRemove = mutableListOf<String>()
         readableDatabase.rawQuery("SELECT $COL_PATH FROM $TABLE", null).use { cursor ->
             while (cursor.moveToNext()) {
@@ -159,7 +206,7 @@ class SqliteHashCache(context: Context) :
         }
         if (toRemove.isEmpty()) return
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (path in toRemove) {
                 db.delete(TABLE, "$COL_PATH = ?", arrayOf(path))
@@ -171,6 +218,7 @@ class SqliteHashCache(context: Context) :
     }
 
     override fun clear() {
+        flushBatch()
         writableDatabase.delete(TABLE, null, null)
     }
 

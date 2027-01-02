@@ -21,6 +21,8 @@ import com.duplicatefinder.model.ScanProgress
 import com.duplicatefinder.model.ScanState
 import com.duplicatefinder.prefs.AppPreferences
 import com.duplicatefinder.scan.DuplicateScanner
+import com.duplicatefinder.storage.LastScanStore
+import com.duplicatefinder.storage.VolumeManager
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -128,6 +130,12 @@ class ScanService : Service() {
 
         val roots = rootPaths.map { File(it) }
         val excluded = prefs.getExcludedFolders()
+        val minSizeBytes = prefs.getMinFileSizeBytes()
+        val allowedCategories = prefs.getScanCategories()
+        val includeHidden = prefs.getIncludeHiddenFolders()
+        val knownRoots = VolumeManager(applicationContext).volumeRoots().toSet()
+        val isFullVolumeScan = rootPaths.isNotEmpty() && rootPaths.toSet().containsAll(knownRoots)
+        val lastScanStore = LastScanStore(applicationContext)
 
         executor.execute {
             try {
@@ -136,7 +144,11 @@ class ScanService : Service() {
                     roots = roots,
                     excludedFolders = excluded,
                     scanMode = scanMode,
-                    control = control
+                    control = control,
+                    minFileSizeBytes = minSizeBytes,
+                    allowedCategories = allowedCategories,
+                    includeHiddenFolders = includeHidden,
+                    pruneCacheAfterWalk = isFullVolumeScan
                 ) { progress ->
                     val effectiveState = if (control.isPaused()) ScanState.PAUSED else progress.state
                     val updated = progress.copy(state = effectiveState, scanMode = scanMode)
@@ -155,6 +167,7 @@ class ScanService : Service() {
                     skippedCount = result.skippedCount,
                     percent = 100
                 )
+                lastScanStore.save(done, result.groups)
                 ScanRepository.updateProgress(done)
                 updateNotification(done, force = true)
             } catch (_: ScanCancelledException) {
@@ -227,7 +240,8 @@ class ScanService : Service() {
                 if (progress.isIndeterminate) {
                     "${progress.stage.label} · ${progress.filesScanned} files"
                 } else if (progress.hashTotal > 0) {
-                    "${progress.stage.label} · ${progress.hashedCount}/${progress.hashTotal} (${progress.percent}%)"
+                    val etaPart = if (progress.etaSeconds >= 0L) " · ~${formatEta(progress.etaSeconds)}" else ""
+                    "${progress.stage.label} · ${progress.hashedCount}/${progress.hashTotal} (${progress.percent}%)$etaPart"
                 } else {
                     "${progress.stage.label} (${progress.percent}%)"
                 }
@@ -274,5 +288,13 @@ class ScanService : Service() {
         }
 
         return builder.build()
+    }
+
+    private fun formatEta(seconds: Long): String {
+        return when {
+            seconds < 60L -> "${seconds}s left"
+            seconds < 3600L -> "${seconds / 60L}m ${seconds % 60L}s left"
+            else -> "${seconds / 3600L}h ${(seconds % 3600L) / 60L}m left"
+        }
     }
 }

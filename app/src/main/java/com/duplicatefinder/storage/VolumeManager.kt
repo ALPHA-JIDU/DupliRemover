@@ -91,10 +91,35 @@ class VolumeManager(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var cachedRoots: List<String> = emptyList()
+    @Volatile
+    private var cachedCanonicalRoots: List<String> = emptyList()
+    @Volatile
+    private var cacheTimestampMs: Long = 0L
+
+    fun invalidateCache() {
+        cacheTimestampMs = 0L
+    }
+
+    private fun ensureRootsCached() {
+        val now = System.currentTimeMillis()
+        if (cachedRoots.isNotEmpty() && (now - cacheTimestampMs) < 5_000L) {
+            return
+        }
+        val roots = listVolumes().map { it.path }
+        val canonical = roots.map { root ->
+            runCatching { File(root).canonicalPath }.getOrDefault(root)
+        }
+        cachedRoots = roots
+        cachedCanonicalRoots = canonical
+        cacheTimestampMs = now
+    }
+
     fun isPathInsideKnownVolume(path: String): Boolean {
         val canonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return false
-        return volumeRoots().any { root ->
-            val canonRoot = runCatching { File(root).canonicalPath }.getOrDefault(root)
+        ensureRootsCached()
+        return cachedCanonicalRoots.any { canonRoot ->
             canonical == canonRoot || canonical.startsWith("$canonRoot/")
         }
     }

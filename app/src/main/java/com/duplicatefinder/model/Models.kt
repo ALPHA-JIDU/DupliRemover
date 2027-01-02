@@ -88,6 +88,8 @@ data class ScanProgress(
     val stageTotal: Int = 1,
     val isIndeterminate: Boolean = false,
     val percent: Int = 0,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L,
     val groupCount: Int = 0,
     val totalWastedBytes: Long = 0L,
     val cacheHits: Int = 0,

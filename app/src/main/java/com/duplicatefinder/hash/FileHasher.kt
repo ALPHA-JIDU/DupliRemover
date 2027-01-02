@@ -21,7 +21,7 @@ class FileHasher {
     companion object {
         const val EDGE_BYTES = 64 * 1024 // 64 KB
         const val FULL_THRESHOLD = EDGE_BYTES * 2L // 128 KB
-        private const val STREAM_BUFFER_SIZE = 64 * 1024
+        private const val STREAM_BUFFER_SIZE = 256 * 1024 // 256 KB streaming buffer for UFS flash
     }
 
     /**
