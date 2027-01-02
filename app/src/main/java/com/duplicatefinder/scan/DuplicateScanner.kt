@@ -384,6 +384,7 @@ class DuplicateScanner(
             val byPartial = HashMap<String, MutableList<FileEntry>>()
             val partialStartPct = 0
             val partialEndPct = if (scanMode == ScanMode.PARTIAL_HASH) 99 else 35
+            val smallFilesReusedFromCache = HashSet<String>()
 
             emit(
                 ScanProgress(
@@ -419,6 +420,9 @@ class DuplicateScanner(
                 val partial = try {
                     if (cached?.partialHash != null) {
                         cacheHits++
+                        if (entry.size <= FileHasher.FULL_THRESHOLD) {
+                            smallFilesReusedFromCache.add(entry.path)
+                        }
                         cached.partialHash
                     } else {
                         val computed = hasher.partialHash(file, control)
@@ -527,6 +531,9 @@ class DuplicateScanner(
                 val full = if (entry.size <= FileHasher.FULL_THRESHOLD && entry.fullHash != null) {
                     // Already hashed completely in Stage 2 — zero extra disk read!
                     fullProcessedBytes += entry.size
+                    if (entry.path in smallFilesReusedFromCache) {
+                        cacheHits++
+                    }
                     entry.fullHash
                 } else {
                     val file = File(entry.path)
