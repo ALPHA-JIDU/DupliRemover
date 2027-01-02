@@ -51,29 +51,12 @@ class MainActivity : AppCompatActivity(), BridgeHost {
     private lateinit var prefs: AppPreferences
     private lateinit var volumeManager: VolumeManager
     private lateinit var recycleBin: RecycleBinManager
+    private lateinit var previewMediaHandler: LocalMediaHandler
     private lateinit var assetLoader: WebViewAssetLoader
     private var pendingPickerPurpose: String = "scan"
 
     private val progressListener: (ScanProgress) -> Unit = { progress ->
-        val json = JSONObject().apply {
-            put("state", progress.state.id)
-            put("scanMode", progress.scanMode.id)
-            put("scanModeLabel", progress.scanMode.label)
-            put("stage", progress.stage.id)
-            put("stageLabel", progress.stage.label)
-            put("currentFolder", progress.currentFolder)
-            put("filesScanned", progress.filesScanned)
-            put("candidatesFound", progress.candidatesFound)
-            put("hashedCount", progress.hashedCount)
-            put("hashTotal", progress.hashTotal)
-            put("percent", progress.percent)
-            put("groupCount", progress.groupCount)
-            put("totalWastedBytes", progress.totalWastedBytes)
-            put("cacheHits", progress.cacheHits)
-            put("skippedCount", progress.skippedCount)
-            put("errorMessage", progress.errorMessage ?: JSONObject.NULL)
-        }.toString()
-        dispatchEvent("scanProgress", json)
+        dispatchEvent("scanProgress", progressToJson(progress).toString())
     }
 
     private val folderPickerLauncher = registerForActivityResult(
@@ -108,11 +91,13 @@ class MainActivity : AppCompatActivity(), BridgeHost {
         volumeManager = VolumeManager(applicationContext)
         recycleBin = RecycleBinManager(volumeRootsProvider = { volumeManager.volumeRoots() })
 
+        previewMediaHandler = LocalMediaHandler(volumeManager, LocalMediaHandler.Mode.PREVIEW)
+
         assetLoader = WebViewAssetLoader.Builder()
             .setDomain(ASSET_HOST)
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .addPathHandler("/thumbs/", LocalMediaHandler(volumeManager, LocalMediaHandler.Mode.THUMB))
-            .addPathHandler("/preview/", LocalMediaHandler(volumeManager, LocalMediaHandler.Mode.PREVIEW))
+            .addPathHandler("/preview/", previewMediaHandler)
             .build()
 
         webView = WebView(this).apply {
@@ -160,6 +145,11 @@ class MainActivity : AppCompatActivity(), BridgeHost {
             ): WebResourceResponse? {
                 val uri = request.url
                 if (uri.scheme == "https" && uri.host == ASSET_HOST) {
+                    val encodedPath = uri.encodedPath ?: ""
+                    if (encodedPath.startsWith("/preview/")) {
+                        val token = encodedPath.removePrefix("/preview/")
+                        return previewMediaHandler.handlePreview(token, request.requestHeaders)
+                    }
                     return assetLoader.shouldInterceptRequest(uri)
                 }
                 // Strictly block every external URL.
@@ -210,25 +200,34 @@ class MainActivity : AppCompatActivity(), BridgeHost {
             put("volumes", JSONObject().put("count", volumeManager.listVolumes().size))
         }
         dispatchEvent("permissionChanged", payload.toString())
-        dispatchEvent("scanProgress", JSONObject().apply {
-            val p = ScanRepository.progress
+        dispatchEvent("scanProgress", progressToJson(ScanRepository.progress).toString())
+    }
+
+    private fun progressToJson(p: ScanProgress): JSONObject {
+        return JSONObject().apply {
             put("state", p.state.id)
             put("scanMode", p.scanMode.id)
             put("scanModeLabel", p.scanMode.label)
             put("stage", p.stage.id)
             put("stageLabel", p.stage.label)
             put("currentFolder", p.currentFolder)
+            put("currentFile", p.currentFile)
             put("filesScanned", p.filesScanned)
             put("candidatesFound", p.candidatesFound)
             put("hashedCount", p.hashedCount)
             put("hashTotal", p.hashTotal)
+            put("bytesProcessed", p.bytesProcessed)
+            put("bytesTotal", p.bytesTotal)
+            put("stageStep", p.stageStep)
+            put("stageTotal", p.stageTotal)
+            put("isIndeterminate", p.isIndeterminate)
             put("percent", p.percent)
             put("groupCount", p.groupCount)
             put("totalWastedBytes", p.totalWastedBytes)
             put("cacheHits", p.cacheHits)
             put("skippedCount", p.skippedCount)
             put("errorMessage", p.errorMessage ?: JSONObject.NULL)
-        }.toString())
+        }
     }
 
     override fun onStop() {

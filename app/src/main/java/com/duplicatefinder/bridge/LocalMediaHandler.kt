@@ -13,11 +13,14 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
+import java.io.RandomAccessFile
 import java.util.Base64
 
 /**
- * Serves strictly local thumbnails (/thumbs/<base64UrlPath>) and in-app previews (/preview/<base64UrlPath>)
- * through WebViewAssetLoader without enabling file:// access or external network requests.
+ * Serves strictly local thumbnails (/thumbs/<base64UrlPath>) and seekable in-app previews
+ * (/preview/<base64UrlPath>) with HTTP byte-range (206 Partial Content) support so video and
+ * audio scrubbing works accurately without enabling file:// access or external network requests.
  */
 class LocalMediaHandler(
     private val volumeManager: VolumeManager,
@@ -27,10 +30,17 @@ class LocalMediaHandler(
     enum class Mode { THUMB, PREVIEW }
 
     override fun handle(path: String): WebResourceResponse? {
-        val decodedPath = runCatching {
-            String(Base64.getUrlDecoder().decode(path), Charsets.UTF_8)
-        }.getOrNull() ?: return notFound()
+        return when (mode) {
+            Mode.THUMB -> {
+                val file = resolveAuthorizedFile(path) ?: return forbiddenOrNotFound(path)
+                serveThumbnail(file)
+            }
+            Mode.PREVIEW -> handlePreview(path, null)
+        }
+    }
 
+    fun handlePreview(token: String, requestHeaders: Map<String, String>?): WebResourceResponse {
+        val decodedPath = decodeToken(token) ?: return notFound()
         if (!volumeManager.isPathInsideKnownVolume(decodedPath)) {
             return forbidden()
         }
@@ -38,11 +48,26 @@ class LocalMediaHandler(
         if (!file.exists() || !file.isFile || !file.canRead()) {
             return notFound()
         }
+        return servePreview(file, requestHeaders)
+    }
 
-        return when (mode) {
-            Mode.THUMB -> serveThumbnail(file)
-            Mode.PREVIEW -> servePreview(file)
-        }
+    private fun resolveAuthorizedFile(token: String): File? {
+        val decodedPath = decodeToken(token) ?: return null
+        if (!volumeManager.isPathInsideKnownVolume(decodedPath)) return null
+        val file = File(decodedPath)
+        if (!file.exists() || !file.isFile || !file.canRead()) return null
+        return file
+    }
+
+    private fun forbiddenOrNotFound(token: String): WebResourceResponse {
+        val decodedPath = decodeToken(token) ?: return notFound()
+        return if (!volumeManager.isPathInsideKnownVolume(decodedPath)) forbidden() else notFound()
+    }
+
+    private fun decodeToken(token: String): String? {
+        return runCatching {
+            String(Base64.getUrlDecoder().decode(token), Charsets.UTF_8)
+        }.getOrNull()
     }
 
     private fun serveThumbnail(file: File): WebResourceResponse? {
@@ -50,13 +75,13 @@ class LocalMediaHandler(
         val isBin = file.extension.equals("bin", ignoreCase = true)
         val bitmap: Bitmap? = try {
             when {
-                category == FileCategory.PHOTOS || isBin -> decodeSampledBitmap(file, 160, 160)
+                category == FileCategory.PHOTOS || isBin -> decodeSampledBitmap(file, 240, 240)
                 category == FileCategory.VIDEOS -> {
                     val retriever = MediaMetadataRetriever()
                     try {
                         retriever.setDataSource(file.absolutePath)
                         retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            ?.let { scaleCenterCrop(it, Size(160, 160)) }
+                            ?.let { scaleCenterCrop(it, Size(240, 240)) }
                     } finally {
                         runCatching { retriever.release() }
                     }
@@ -84,16 +109,147 @@ class LocalMediaHandler(
         )
     }
 
-    private fun servePreview(file: File): WebResourceResponse {
+    private fun servePreview(file: File, requestHeaders: Map<String, String>?): WebResourceResponse {
         val mime = FileClassifier.mimeTypeOf(file.name)
-        return WebResourceResponse(
-            mime,
-            null,
-            200,
-            "OK",
-            mapOf("Cache-Control" to "no-store"),
-            FileInputStream(file)
-        )
+        val totalLength = file.length()
+        if (totalLength <= 0L) {
+            return WebResourceResponse(
+                mime,
+                null,
+                200,
+                "OK",
+                mapOf(
+                    "Accept-Ranges" to "bytes",
+                    "Content-Length" to "0",
+                    "Cache-Control" to "no-store"
+                ),
+                ByteArrayInputStream(ByteArray(0))
+            )
+        }
+
+        val rangeHeader = requestHeaders
+            ?.entries
+            ?.firstOrNull { it.key.equals("Range", ignoreCase = true) }
+            ?.value
+            ?.trim()
+
+        if (!rangeHeader.isNullOrEmpty() && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            val spec = rangeHeader.substring(6).substringBefore(',').trim()
+            val parsed = parseByteRange(spec, totalLength)
+            if (parsed == null) {
+                return WebResourceResponse(
+                    mime,
+                    null,
+                    416,
+                    "Range Not Satisfiable",
+                    mapOf(
+                        "Accept-Ranges" to "bytes",
+                        "Content-Range" to "bytes */$totalLength",
+                        "Cache-Control" to "no-store"
+                    ),
+                    ByteArrayInputStream(ByteArray(0))
+                )
+            }
+            val (start, end) = parsed
+            val contentLength = (end - start) + 1L
+            return try {
+                val raf = RandomAccessFile(file, "r")
+                val stream = RangeFileInputStream(raf, start, contentLength)
+                WebResourceResponse(
+                    mime,
+                    null,
+                    206,
+                    "Partial Content",
+                    mapOf(
+                        "Accept-Ranges" to "bytes",
+                        "Content-Range" to "bytes $start-$end/$totalLength",
+                        "Content-Length" to contentLength.toString(),
+                        "Cache-Control" to "no-store"
+                    ),
+                    stream
+                )
+            } catch (_: Exception) {
+                notFound()
+            }
+        }
+
+        return try {
+            WebResourceResponse(
+                mime,
+                null,
+                200,
+                "OK",
+                mapOf(
+                    "Accept-Ranges" to "bytes",
+                    "Content-Length" to totalLength.toString(),
+                    "Cache-Control" to "no-store"
+                ),
+                FileInputStream(file)
+            )
+        } catch (_: Exception) {
+            notFound()
+        }
+    }
+
+    private fun parseByteRange(spec: String, totalLength: Long): Pair<Long, Long>? {
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val startPart = spec.substring(0, dash).trim()
+        val endPart = spec.substring(dash + 1).trim()
+
+        val start: Long
+        val end: Long
+        if (startPart.isEmpty()) {
+            val suffixLength = endPart.toLongOrNull() ?: return null
+            if (suffixLength <= 0L) return null
+            start = (totalLength - suffixLength).coerceAtLeast(0L)
+            end = totalLength - 1L
+        } else {
+            start = startPart.toLongOrNull() ?: return null
+            end = if (endPart.isEmpty()) {
+                totalLength - 1L
+            } else {
+                (endPart.toLongOrNull() ?: return null).coerceAtMost(totalLength - 1L)
+            }
+        }
+
+        if (start < 0L || start >= totalLength || end < start) return null
+        return start to end
+    }
+
+    private class RangeFileInputStream(
+        private val raf: RandomAccessFile,
+        startOffset: Long,
+        length: Long
+    ) : InputStream() {
+        private var remaining: Long = length
+
+        init {
+            raf.seek(startOffset)
+        }
+
+        override fun read(): Int {
+            if (remaining <= 0L) return -1
+            val b = raf.read()
+            if (b != -1) remaining--
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0L) return -1
+            val toRead = minOf(len.toLong(), remaining).toInt()
+            val count = raf.read(b, off, toRead)
+            if (count > 0) remaining -= count.toLong()
+            return count
+        }
+
+        override fun available(): Int {
+            return remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+
+        override fun close() {
+            raf.close()
+        }
     }
 
     private fun decodeSampledBitmap(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {

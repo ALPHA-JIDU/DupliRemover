@@ -112,4 +112,60 @@ class RecycleBinManagerTest {
         assertFalse(File(item2.binFilePath).exists())
         assertTrue(manager.listItems().isEmpty())
     }
+
+    @Test
+    fun indexJsonSurvivesFreshManagerAndRestoresExactMetadataAndDate() {
+        val volume = temp.newFolder("vol_reinstall")
+        val oldTimestamp = 1_158_019_200_000L // 12 Sep 2006 UTC
+        val original = File(volume, "Archive/Holiday \"2006\"/memory.jpg").apply {
+            parentFile?.mkdirs()
+            writeText("real-photo-bytes-2006")
+            setLastModified(oldTimestamp)
+        }
+        val expectedMtime = original.lastModified()
+
+        val firstManager = RecycleBinManager(volumeRootsProvider = { listOf(volume.absolutePath) })
+        val moved = firstManager.moveToBin(
+            FileEntry(
+                path = original.absolutePath,
+                name = original.name,
+                parentPath = original.parent ?: "",
+                size = original.length(),
+                lastModified = expectedMtime,
+                category = FileCategory.PHOTOS,
+                mimeType = "image/jpeg"
+            ),
+            "sha256-2006"
+        ).getOrThrow()
+
+        assertFalse(original.exists())
+        assertTrue(moved.binFilePath.endsWith(".bin"))
+        val indexJson = File(volume, ".DuplicateFinderBin/index.json")
+        assertTrue(indexJson.exists())
+        val rawIndex = indexJson.readText(Charsets.UTF_8)
+        assertTrue(rawIndex.contains("\"fileName\": \"memory.jpg\""))
+        assertTrue(rawIndex.contains("\"extension\": \"jpg\""))
+        assertTrue(rawIndex.contains("\"originalLastModified\": $expectedMtime"))
+
+        // Simulate clearing app data or reinstalling: create a brand-new manager instance.
+        val reinstalledManager = RecycleBinManager(volumeRootsProvider = { listOf(volume.absolutePath) })
+        val recoveredItems = reinstalledManager.listItems()
+        assertEquals(1, recoveredItems.size)
+        val recovered = recoveredItems.first()
+        assertEquals("memory.jpg", recovered.fileName)
+        assertEquals(original.absolutePath, recovered.originalPath)
+        assertEquals(expectedMtime, recovered.originalLastModified)
+        assertTrue(recovered.deletedAt > recovered.originalLastModified)
+
+        // Restore must bring back exact original name, extension, path, and modified time.
+        val restored = reinstalledManager.restoreItems(setOf(recovered.id))
+        assertTrue(restored.failures.isEmpty())
+        assertEquals(1, restored.restored.size)
+        assertFalse(restored.restored.first().renamedOnConflict)
+        assertEquals(original.absolutePath, restored.restored.first().restoredPath)
+        assertTrue(original.exists())
+        assertEquals("real-photo-bytes-2006", original.readText())
+        assertEquals(expectedMtime, original.lastModified())
+    }
 }
+

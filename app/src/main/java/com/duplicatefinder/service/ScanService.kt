@@ -113,7 +113,8 @@ class ScanService : Service() {
         val initial = ScanProgress(
             state = ScanState.SCANNING,
             scanMode = scanMode,
-            currentFolder = rootPaths.firstOrNull() ?: ""
+            currentFolder = rootPaths.firstOrNull() ?: "",
+            isIndeterminate = true
         )
         ScanRepository.updateGroups(emptyList())
         ScanRepository.updateProgress(initial)
@@ -216,13 +217,21 @@ class ScanService : Service() {
         val text = when (progress.state) {
             ScanState.COMPLETED -> {
                 if (progress.groupCount == 0) {
-                    "${progress.scanMode.label} · No duplicates found (${progress.filesScanned} scanned)."
+                    "${progress.scanMode.label} · No duplicates (${progress.filesScanned} scanned)"
                 } else {
-                    "${progress.scanMode.label} · ${progress.groupCount} groups found (${progress.filesScanned} scanned)."
+                    "${progress.scanMode.label} · ${progress.groupCount} groups (${progress.filesScanned} scanned)"
                 }
             }
-            ScanState.PAUSED -> "${progress.scanMode.label} · ${progress.filesScanned} files scanned · tap Resume."
-            else -> "${progress.scanMode.label} · ${progress.stage.label} (${progress.percent}%)"
+            ScanState.PAUSED -> "${progress.scanMode.label} · Paused (${progress.percent}%)"
+            else -> {
+                if (progress.isIndeterminate) {
+                    "${progress.stage.label} · ${progress.filesScanned} files"
+                } else if (progress.hashTotal > 0) {
+                    "${progress.stage.label} · ${progress.hashedCount}/${progress.hashTotal} (${progress.percent}%)"
+                } else {
+                    "${progress.stage.label} (${progress.percent}%)"
+                }
+            }
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -235,7 +244,7 @@ class ScanService : Service() {
             .setAutoCancel(progress.state == ScanState.COMPLETED)
 
         if (progress.state == ScanState.SCANNING || progress.state == ScanState.PAUSED) {
-            builder.setProgress(100, progress.percent.coerceIn(0, 100), progress.percent <= 5)
+            builder.setProgress(100, progress.percent.coerceIn(0, 100), progress.isIndeterminate)
 
             if (progress.state == ScanState.SCANNING) {
                 val pauseIntent = PendingIntent.getService(

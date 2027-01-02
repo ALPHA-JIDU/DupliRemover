@@ -48,8 +48,12 @@ class FileHasher {
         return digest.digest().toHex()
     }
 
-    /** Computes full-file SHA-256 using streaming 64 KB reads. */
-    fun fullHash(file: File, control: HashControl = NoOpHashControl): String {
+    /** Computes full-file SHA-256 using streaming 64 KB reads, optionally reporting bytes read. */
+    fun fullHash(
+        file: File,
+        control: HashControl = NoOpHashControl,
+        onBytesRead: ((Long) -> Unit)? = null
+    ): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(STREAM_BUFFER_SIZE)
         FileInputStream(file).use { input ->
@@ -58,6 +62,7 @@ class FileHasher {
                 val read = input.read(buffer)
                 if (read <= 0) break
                 digest.update(buffer, 0, read)
+                onBytesRead?.invoke(read.toLong())
             }
         }
         return digest.digest().toHex()

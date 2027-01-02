@@ -164,4 +164,73 @@ class SafetyPolicyTest {
         assertTrue(plan.approvedEntries.isEmpty())
         assertEquals(1, plan.failures.size)
     }
+
+    @Test
+    fun allowsFullGroupDeleteWhenExplicitlyOptedInAndAllMatch() {
+        val dir = temp.newFolder("full_group_ok")
+        val content = "identical-full-group-delete-payload"
+        val first = File(dir, "copy1.txt").apply {
+            writeText(content)
+            setLastModified(1_158_019_200_000L) // Sep 2006
+        }
+        val second = File(dir, "copy2.txt").apply {
+            writeText(content)
+            setLastModified(1_700_000_000_000L)
+        }
+        val hash = hasher.fullHash(first)
+        val group = DuplicateGroup(
+            id = "full-${first.length()}-$hash",
+            hash = hash,
+            size = first.length(),
+            wastedBytes = first.length(),
+            category = FileCategory.DOCUMENTS,
+            files = listOf(entryFor(first, hash), entryFor(second, hash))
+        )
+
+        val plan = policy.validateRemoval(
+            groups = listOf(group),
+            requestedPaths = setOf(first.absolutePath, second.absolutePath),
+            allowedFullGroupIds = setOf(group.id)
+        )
+
+        assertTrue(plan.preservedCopies.isEmpty())
+        assertTrue(plan.failures.isEmpty())
+        assertEquals(2, plan.approvedEntries.size)
+    }
+
+    @Test
+    fun blocksFullGroupDeleteWhenAnyFileChangedOrDiffers() {
+        val dir = temp.newFolder("full_group_blocked")
+        val first = File(dir, "a.txt").apply {
+            writeText("identical-12345")
+            setLastModified(1_700_000_000_000L)
+        }
+        val second = File(dir, "b.txt").apply {
+            writeText("identical-12345")
+            setLastModified(1_700_000_060_000L)
+        }
+        val hash = hasher.fullHash(first)
+        val group = DuplicateGroup(
+            id = "full-bad-${first.length()}-$hash",
+            hash = hash,
+            size = first.length(),
+            wastedBytes = first.length(),
+            category = FileCategory.DOCUMENTS,
+            files = listOf(entryFor(first, hash), entryFor(second, hash))
+        )
+
+        // Alter one copy after scan without changing its length
+        second.writeText("different-98765")
+
+        val plan = policy.validateRemoval(
+            groups = listOf(group),
+            requestedPaths = setOf(first.absolutePath, second.absolutePath),
+            allowedFullGroupIds = setOf(group.id)
+        )
+
+        assertTrue(plan.approvedEntries.isEmpty())
+        assertEquals(1, plan.failures.size)
+        assertEquals(second.absolutePath, plan.failures.first().path)
+    }
 }
+

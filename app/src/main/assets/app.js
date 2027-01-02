@@ -39,10 +39,16 @@
       stage: 'walking',
       stageLabel: 'Scanning folders',
       currentFolder: '',
+      currentFile: '',
       filesScanned: 0,
       candidatesFound: 0,
       hashedCount: 0,
       hashTotal: 0,
+      bytesProcessed: 0,
+      bytesTotal: 0,
+      stageStep: 1,
+      stageTotal: 3,
+      isIndeterminate: false,
       percent: 0,
       groupCount: 0,
       totalWastedBytes: 0,
@@ -60,6 +66,7 @@
     hasMoreGroups: false,
     selectedPaths: new Set(),
     selectedBytesMap: new Map(),
+    fullGroupDeleteIds: new Set(),
     autoSelectTotalBytes: 0,
     binItems: [],
     binTotalBytes: 0,
@@ -122,11 +129,12 @@
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
       node.classList.add('hidden');
-    }, 3200);
+    }, 2600);
   }
 
-  function starSvg(filled) {
-    return '<svg width="20" height="20" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+  function starSvg(filled, size) {
+    const px = size || 20;
+    return '<svg width="' + px + '" height="' + px + '" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
   }
 
   function categorySvg(cat) {
@@ -204,7 +212,7 @@
       Object.values(views).forEach((v) => v.classList.add('hidden'));
       el('permission-refused-note').classList.toggle('hidden', !state.permissionAttempted);
       el('topbar-title').textContent = 'Duplicate Finder';
-      el('topbar-meta').textContent = 'Permission needed';
+      el('topbar-meta').textContent = '';
     } else {
       permView.classList.add('hidden');
       Object.entries(views).forEach(([key, node]) => {
@@ -212,11 +220,11 @@
       });
       el('topbar-title').textContent = titles[state.activeTab] || 'Duplicate Finder';
       if (state.activeTab === 'results' && state.totalGroups > 0) {
-        el('topbar-meta').textContent = formatBytes(state.totalWastedBytes) + ' wasted';
+        el('topbar-meta').textContent = formatBytes(state.totalWastedBytes);
       } else if (state.activeTab === 'saved') {
         const total = state.favoriteFiles.length + state.favoriteFolders.length;
-        el('topbar-meta').textContent = total + ' saved';
-      } else if (state.activeTab === 'bin') {
+        el('topbar-meta').textContent = total > 0 ? String(total) : '';
+      } else if (state.activeTab === 'bin' && state.binItems.length > 0) {
         el('topbar-meta').textContent = formatBytes(state.binTotalBytes);
       } else {
         el('topbar-meta').textContent = '';
@@ -226,8 +234,7 @@
     document.querySelectorAll('.nav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
     });
-    const binCountEl = el('nav-bin-count');
-    binCountEl.textContent = state.binItems.length > 0 ? '(' + state.binItems.length + ')' : '';
+    el('nav-bin-count').textContent = state.binItems.length > 0 ? '(' + state.binItems.length + ')' : '';
     const savedTotal = state.favoriteFiles.length + state.favoriteFolders.length;
     el('nav-saved-count').textContent = savedTotal > 0 ? '(' + savedTotal + ')' : '';
   }
@@ -236,6 +243,7 @@
     if (!bridge()) return;
     state.selectedPaths.clear();
     state.selectedBytesMap.clear();
+    state.fullGroupDeleteIds.clear();
     state.autoSelectTotalBytes = 0;
     el('results-failure-banner').classList.add('hidden');
     if (bridge().startScanWithMode) {
@@ -248,35 +256,43 @@
   function handleScanAnother() {
     state.selectedPaths.clear();
     state.selectedBytesMap.clear();
+    state.fullGroupDeleteIds.clear();
     state.autoSelectTotalBytes = 0;
     state.loadedGroups = [];
     state.groupIndex.clear();
     state.totalGroups = 0;
     state.hasResults = false;
-    state.progress = Object.assign({}, state.progress, { state: 'idle', percent: 0, errorMessage: null });
+    state.progress = Object.assign({}, state.progress, {
+      state: 'idle',
+      percent: 0,
+      isIndeterminate: false,
+      bytesProcessed: 0,
+      bytesTotal: 0,
+      currentFile: '',
+      currentFolder: '',
+      errorMessage: null
+    });
     if (bridge() && bridge().clearScanResults) {
       bridge().clearScanResults();
     }
     setTab('scan');
     el('main-content').scrollTop = 0;
-    showToast('Ready for a new scan. Choose any scan mode below.');
   }
 
   function renderScanView() {
     const volContainer = el('volumes-list');
     if (!state.volumes.length) {
-      volContainer.innerHTML = '<div class="list-row"><span class="body-text-sm">No storage volumes detected.</span></div>';
+      volContainer.innerHTML = '<div class="list-row"><span class="meta-text">No storage detected</span></div>';
     } else {
       volContainer.innerHTML = state.volumes.map((v) => {
         const used = Math.max(0, (v.totalBytes || 0) - (v.freeBytes || 0));
         const pct = v.totalBytes > 0 ? Math.min(100, Math.round((used / v.totalBytes) * 100)) : 0;
-        const kind = v.isRemovable ? 'Removable SD card' : 'Internal storage';
         return (
           '<div class="list-row">' +
             '<div class="row-between">' +
-              '<div>' +
+              '<div style="min-width:0">' +
                 '<div class="body-strong">' + escapeHtml(v.label) + '</div>' +
-                '<div class="meta-text">' + escapeHtml(kind) + ' · ' + escapeHtml(v.path) + '</div>' +
+                '<div class="meta-text">' + escapeHtml(v.path) + '</div>' +
               '</div>' +
               '<div class="meta-strong tabular">' + formatBytes(v.freeBytes) + ' free</div>' +
             '</div>' +
@@ -286,16 +302,16 @@
       }).join('');
     }
 
-    el('scan-cache-meta').textContent = state.cacheCount > 0 ? state.cacheCount + ' cached hashes' : '';
+    el('scan-cache-meta').textContent = state.cacheCount > 0 ? state.cacheCount + ' cached' : '';
 
-    // Custom scan folders with favorite star toggle
     const listEl = el('selected-folders-list');
     const descEl = el('scan-scope-desc');
     if (state.selectedFolders.length === 0) {
       listEl.classList.add('hidden');
-      descEl.textContent = 'All detected storage volumes will be scanned. Pick specific folders to narrow the scan.';
+      descEl.classList.remove('hidden');
+      descEl.textContent = 'All storage';
     } else {
-      descEl.textContent = 'Scanning only the folders below:';
+      descEl.classList.add('hidden');
       listEl.classList.remove('hidden');
       listEl.innerHTML = state.selectedFolders.map((folder) => {
         const isFav = state.favoriteFolders.includes(folder);
@@ -303,11 +319,11 @@
           '<div class="folder-item">' +
             '<span class="folder-path">' + escapeHtml(folder) + '</span>' +
             '<div class="folder-actions">' +
-              '<button class="icon-btn star-btn' + (isFav ? ' starred' : '') + '" type="button" data-fav-folder="' + escapeHtml(folder) + '" aria-label="' + (isFav ? 'Remove folder bookmark' : 'Bookmark folder') + '">' +
-                starSvg(isFav) +
+              '<button class="icon-btn icon-btn-sm star-btn' + (isFav ? ' starred' : '') + '" type="button" data-fav-folder="' + escapeHtml(folder) + '" aria-label="Bookmark folder">' +
+                starSvg(isFav, 17) +
               '</button>' +
-              '<button class="icon-btn" type="button" data-remove-scan-folder="' + escapeHtml(folder) + '" aria-label="Remove folder">' +
-                '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
+              '<button class="icon-btn icon-btn-sm" type="button" data-remove-scan-folder="' + escapeHtml(folder) + '" aria-label="Remove folder">' +
+                '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
               '</button>' +
             '</div>' +
           '</div>'
@@ -319,8 +335,7 @@
           const path = btn.getAttribute('data-fav-folder');
           if (bridge() && bridge().toggleFavoriteFolder) {
             state.favoriteFolders = safeParse(bridge().toggleFavoriteFolder(path), []);
-            const nowFav = state.favoriteFolders.includes(path);
-            showToast(nowFav ? 'Folder bookmarked to Saved.' : 'Folder bookmark removed.');
+            showToast(state.favoriteFolders.includes(path) ? 'Folder saved' : 'Folder removed');
             renderScanView();
             renderVisibility();
           }
@@ -340,27 +355,56 @@
     const p = state.progress;
     const isRunning = p.state === 'scanning' || p.state === 'paused';
     const hasCompletedOrExisting = p.state === 'completed' || p.state === 'cancelled' || state.hasResults || state.totalGroups > 0;
-    const progressCard = el('scan-progress-card');
-    const summaryCard = el('scan-summary-card');
-    const ctaWrap = el('scan-cta-wrap');
 
-    progressCard.classList.toggle('hidden', !isRunning && p.state !== 'error');
-    summaryCard.classList.toggle('hidden', !hasCompletedOrExisting || isRunning);
-    // Unlock all 4 scan mode buttons whenever a scan is not actively running.
-    ctaWrap.classList.toggle('hidden', isRunning);
+    el('scan-progress-card').classList.toggle('hidden', !isRunning && p.state !== 'error');
+    el('scan-summary-card').classList.toggle('hidden', !hasCompletedOrExisting || isRunning);
+    el('scan-cta-wrap').classList.toggle('hidden', isRunning);
 
     if (isRunning || p.state === 'error') {
-      el('progress-stage-label').textContent = p.state === 'paused' ? 'Paused' : (p.stageLabel || 'Scanning');
-      el('progress-mode-label').textContent = 'Mode: ' + (p.scanModeLabel || MODE_LABELS[p.scanMode] || 'All 3 stages');
-      el('progress-percent').textContent = (p.percent || 0) + '%';
-      el('progress-fill').style.width = Math.min(100, Math.max(0, p.percent || 0)) + '%';
-      el('progress-track').setAttribute('aria-valuenow', String(p.percent || 0));
-      el('progress-folder').textContent = p.currentFolder || '';
+      const isPaused = p.state === 'paused';
+      const indeterminate = Boolean(p.isIndeterminate) && p.state !== 'error';
+      const pct = Math.min(100, Math.max(0, Number(p.percent) || 0));
+
+      el('progress-stage-label').textContent = isPaused ? 'Paused' : (p.stageLabel || 'Scanning');
+      const stepText = p.stageTotal > 1 ? 'Step ' + (p.stageStep || 1) + '/' + p.stageTotal : '';
+      const modeText = p.scanModeLabel || MODE_LABELS[p.scanMode] || '';
+      el('progress-stage-step').textContent = [modeText, stepText].filter(Boolean).join(' · ');
+
+      el('progress-percent').textContent = indeterminate ? 'Indexing' : pct + '%';
+
+      const fill = el('progress-fill');
+      const track = el('progress-track');
+      fill.classList.toggle('indeterminate', indeterminate);
+      fill.classList.toggle('paused', isPaused);
+      if (indeterminate) {
+        fill.style.width = '';
+        track.removeAttribute('aria-valuenow');
+      } else {
+        fill.style.width = pct + '%';
+        track.setAttribute('aria-valuenow', String(pct));
+      }
+
+      // Real numeric subline: file ratio + byte ratio
+      const parts = [];
+      if (indeterminate) {
+        if (p.bytesProcessed > 0) parts.push(formatBytes(p.bytesProcessed) + ' found');
+      } else {
+        if (p.hashTotal > 0) parts.push((p.hashedCount || 0) + ' / ' + p.hashTotal);
+        if (p.bytesTotal > 0) parts.push(formatBytes(p.bytesProcessed || 0) + ' / ' + formatBytes(p.bytesTotal));
+      }
+      el('progress-subline').textContent = parts.join(' · ');
+
+      const activeDisplay = p.currentFile
+        ? (p.currentFolder ? p.currentFolder + '/' + p.currentFile : p.currentFile)
+        : (p.currentFolder || '');
+      el('progress-active-path').textContent = activeDisplay;
+
       el('progress-files').textContent = String(p.filesScanned || 0);
       el('progress-cache').textContent = String(p.cacheHits || 0);
       el('progress-skipped').textContent = String(p.skippedCount || 0);
-      el('btn-pause-resume').textContent = p.state === 'paused' ? 'Resume' : 'Pause';
+      el('btn-pause-resume').textContent = isPaused ? 'Resume' : 'Pause';
       el('btn-pause-resume').classList.toggle('hidden', p.state === 'error');
+
       const errBox = el('progress-error');
       if (p.state === 'error' && p.errorMessage) {
         errBox.textContent = p.errorMessage;
@@ -371,14 +415,14 @@
     }
 
     if (hasCompletedOrExisting && !isRunning) {
-      el('summary-heading').textContent = p.state === 'cancelled' ? 'Scan stopped' : 'Scan complete';
+      el('summary-heading').textContent = p.state === 'cancelled' ? 'Stopped' : 'Complete';
       el('summary-mode-label').textContent = p.scanModeLabel || MODE_LABELS[p.scanMode] || '';
       el('summary-groups').textContent = String(p.groupCount || state.totalGroups || 0);
       el('summary-wasted').textContent = formatBytes(p.totalWastedBytes || state.totalWastedBytes || 0);
       el('summary-detail').textContent =
-        'Scanned ' + (p.filesScanned || 0) + ' files · ' +
-        (p.cacheHits || 0) + ' cache hits · ' +
-        (p.skippedCount || 0) + ' skipped.';
+        (p.filesScanned || 0) + ' scanned · ' +
+        (p.cacheHits || 0) + ' cached · ' +
+        (p.skippedCount || 0) + ' skipped';
     }
   }
 
@@ -386,7 +430,7 @@
     const strip = el('filter-strip');
     strip.innerHTML = CATEGORIES.map((cat) => {
       const count = state.categoryCounts[cat.id];
-      const suffix = typeof count === 'number' ? ' (' + count + ')' : '';
+      const suffix = typeof count === 'number' ? ' ' + count : '';
       const active = state.filter === cat.id ? ' active' : '';
       return '<button class="filter-tab' + active + '" role="tab" aria-selected="' + (state.filter === cat.id) + '" data-filter="' + cat.id + '" type="button">' + escapeHtml(cat.label + suffix) + '</button>';
     }).join('');
@@ -427,7 +471,7 @@
 
     renderFilterTabs();
     renderResultsMeta();
-    appendGroupCards(data.groups || []);
+    appendGroupCards(data.groups || [], offset);
     el('results-empty').classList.toggle('hidden', state.totalGroups > 0);
     el('load-more-sentinel').classList.toggle('hidden', !state.hasMoreGroups);
 
@@ -438,22 +482,14 @@
   }
 
   function renderResultsMeta() {
-    if (state.totalGroups === 0) {
-      el('results-summary-text').textContent = '0 duplicate groups';
-    } else {
-      el('results-summary-text').textContent =
-        state.totalGroups + ' group' + (state.totalGroups === 1 ? '' : 's') +
-        ' · ' + formatBytes(state.totalWastedBytes) + ' wasted';
-    }
+    el('results-summary-text').textContent = state.totalGroups === 0
+      ? '0 groups'
+      : state.totalGroups + ' group' + (state.totalGroups === 1 ? '' : 's') + ' · ' + formatBytes(state.totalWastedBytes);
   }
 
   function fileStatusHtml(file, isSelected) {
-    const fav = state.favoriteFileSet.has(file.path);
-    const favTag = fav ? ' · <span class="file-state-fav">Bookmarked</span>' : '';
-    const stateTag = isSelected
-      ? ' · <span class="file-state-remove">To recycle bin</span>'
-      : ' · <span class="file-state-kept">Keep</span>';
-    return formatBytes(file.size) + ' · ' + escapeHtml(formatDate(file.lastModified)) + favTag + stateTag;
+    const deleteTag = isSelected ? ' · <span class="file-state-remove">Bin</span>' : '';
+    return formatBytes(file.size) + ' · ' + escapeHtml(formatDate(file.lastModified)) + deleteTag;
   }
 
   function toggleFavoriteForFile(file) {
@@ -472,7 +508,7 @@
     if (state.previewTarget && state.previewTarget.file.path === file.path) {
       updatePreviewStar(Boolean(res.isFavorite));
     }
-    showToast(res.isFavorite ? 'Bookmarked to Saved.' : 'Bookmark removed.');
+    showToast(res.isFavorite ? 'Bookmarked' : 'Removed');
     renderVisibility();
     if (state.activeTab === 'saved') refreshSavedView();
   }
@@ -483,13 +519,8 @@
         const star = row.querySelector('.star-btn');
         if (star) {
           star.classList.toggle('starred', isFav);
-          star.innerHTML = starSvg(isFav);
+          star.innerHTML = starSvg(isFav, 15);
           star.setAttribute('aria-label', isFav ? 'Remove bookmark' : 'Bookmark file');
-        }
-        const sub = row.querySelector('.file-sub');
-        const info = state.groupIndex.get(path);
-        if (sub && info) {
-          sub.innerHTML = fileStatusHtml(info.file, state.selectedPaths.has(path));
         }
       }
     });
@@ -498,26 +529,45 @@
   function updatePreviewStar(isFav) {
     const btn = el('preview-favorite-btn');
     btn.classList.toggle('starred', isFav);
-    btn.innerHTML = starSvg(isFav);
+    btn.innerHTML = starSvg(isFav, 19);
     btn.setAttribute('aria-label', isFav ? 'Remove bookmark' : 'Bookmark file');
   }
 
-  function appendGroupCards(groups) {
+  function appendGroupCards(groups, offset) {
     const container = el('groups-container');
     const frag = document.createDocumentFragment();
+    const baseOffset = Number(offset) || 0;
 
-    groups.forEach((group) => {
+    groups.forEach((group, idx) => {
       const card = document.createElement('article');
       card.className = 'group-card';
       card.dataset.groupId = group.id;
 
-      const leadName = (group.files && group.files[0]) ? group.files[0].name : 'Duplicate group';
-      const modeText = group.matchModeLabel ? ' · ' + escapeHtml(group.matchModeLabel) : '';
+      const groupNumber = group.indexNumber || (baseOffset + idx + 1);
+      const scanType = group.matchModeLabel || MODE_LABELS[group.matchMode] || 'All 3 stages';
+      const isFullGroupSelected = state.fullGroupDeleteIds.has(group.id) ||
+        (group.files.length > 0 && group.files.every((f) => state.selectedPaths.has(f.path)));
+
       const header = document.createElement('div');
       header.className = 'group-header';
       header.innerHTML =
-        '<div class="group-title">' + escapeHtml(leadName) + '</div>' +
-        '<div class="group-meta tabular">' + group.files.length + ' copies · ' + formatBytes(group.size) + modeText + '</div>';
+        '<div class="group-header-info">' +
+          '<span class="group-num">#' + groupNumber + '</span>' +
+          '<span class="group-meta tabular">' +
+            formatBytes(group.size) + ' · ' +
+            group.files.length + ' copies · ' +
+            escapeHtml(scanType) +
+          '</span>' +
+        '</div>' +
+        '<label class="group-delete-label" aria-label="Delete entire group #' + groupNumber + '">' +
+          '<input type="checkbox" class="group-delete-checkbox" ' + (isFullGroupSelected ? 'checked' : '') + ' />' +
+          '<span>Delete group</span>' +
+        '</label>';
+
+      const groupCheckbox = header.querySelector('.group-delete-checkbox');
+      groupCheckbox.addEventListener('change', () => {
+        toggleFullGroupDelete(group, groupCheckbox.checked, card);
+      });
       card.appendChild(header);
 
       group.files.forEach((file) => {
@@ -528,26 +578,25 @@
         row.dataset.path = file.path;
 
         const thumbHtml = (file.category === 'photos' || file.category === 'videos') && file.thumbUrl
-          ? '<img src="' + escapeHtml(file.thumbUrl) + '" alt="" loading="lazy" />'
+          ? '<img src="' + escapeHtml(file.thumbUrl) + '" alt="" loading="lazy" decoding="async" />'
           : categorySvg(file.category);
 
         row.innerHTML =
-          '<label class="check-hitbox" aria-label="Select ' + escapeHtml(file.name) + '">' +
-            '<input type="checkbox" ' + (isSelected ? 'checked' : '') + ' />' +
-          '</label>' +
-          '<div class="thumb-box">' + thumbHtml + '</div>' +
+          '<div class="file-side-controls">' +
+            '<label class="check-hitbox" aria-label="Select ' + escapeHtml(file.name) + '">' +
+              '<input type="checkbox" ' + (isSelected ? 'checked' : '') + ' />' +
+            '</label>' +
+            '<button class="star-btn star-btn-compact' + (isFav ? ' starred' : '') + '" type="button" data-fav-path="' + escapeHtml(file.path) + '" aria-label="' + (isFav ? 'Remove bookmark' : 'Bookmark file') + '">' +
+              starSvg(isFav, 15) +
+            '</button>' +
+          '</div>' +
+          '<button type="button" class="thumb-box thumb-btn" aria-label="Preview ' + escapeHtml(file.name) + '">' +
+            thumbHtml +
+          '</button>' +
           '<div class="file-info">' +
             '<div class="file-name">' + escapeHtml(file.name) + '</div>' +
             '<div class="file-path">' + escapeHtml(file.parentPath) + '</div>' +
             '<div class="file-sub tabular">' + fileStatusHtml(file, isSelected) + '</div>' +
-          '</div>' +
-          '<div class="row-actions">' +
-            '<button class="icon-btn star-btn' + (isFav ? ' starred' : '') + '" type="button" data-fav-path="' + escapeHtml(file.path) + '" aria-label="' + (isFav ? 'Remove bookmark' : 'Bookmark file') + '">' +
-              starSvg(isFav) +
-            '</button>' +
-            '<button class="icon-btn" type="button" data-preview-path="' + escapeHtml(file.path) + '" aria-label="Preview file">' +
-              '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>' +
-            '</button>' +
           '</div>';
 
         const img = row.querySelector('img');
@@ -563,8 +612,8 @@
           toggleFileSelection(group, file, checkbox.checked, checkbox);
         });
 
+        row.querySelector('.thumb-btn').addEventListener('click', () => openPreview(group, file));
         row.querySelector('.file-info').addEventListener('click', () => openPreview(group, file));
-        row.querySelector('[data-preview-path]').addEventListener('click', () => openPreview(group, file));
         row.querySelector('[data-fav-path]').addEventListener('click', (e) => {
           e.stopPropagation();
           toggleFavoriteForFile(file);
@@ -579,10 +628,30 @@
     container.appendChild(frag);
   }
 
+  function toggleFullGroupDelete(group, shouldDeleteAll, cardEl) {
+    if (shouldDeleteAll) {
+      state.fullGroupDeleteIds.add(group.id);
+      group.files.forEach((f) => {
+        state.selectedPaths.add(f.path);
+        state.selectedBytesMap.set(f.path, f.size);
+        updateRowSelectionVisual(f.path, true);
+      });
+    } else {
+      state.fullGroupDeleteIds.delete(group.id);
+      group.files.forEach((f) => {
+        state.selectedPaths.delete(f.path);
+        state.selectedBytesMap.delete(f.path);
+        updateRowSelectionVisual(f.path, false);
+      });
+    }
+    const headerCb = cardEl ? cardEl.querySelector('.group-delete-checkbox') : null;
+    if (headerCb) headerCb.checked = shouldDeleteAll;
+    renderSelectionBar();
+  }
+
   function refreshSavedView() {
     syncFavoritesFromBridge();
 
-    // Favorite folders
     const folderEmpty = el('fav-folders-empty');
     const folderList = el('fav-folders-list');
     el('fav-folders-count').textContent = String(state.favoriteFolders.length);
@@ -594,11 +663,11 @@
       folderList.classList.remove('hidden');
       folderList.innerHTML = state.favoriteFolders.map((folder) => (
         '<div class="list-row row-between">' +
-          '<div class="folder-path" style="flex:1;min-width:0">' + escapeHtml(folder) + '</div>' +
+          '<div class="folder-path">' + escapeHtml(folder) + '</div>' +
           '<div class="folder-actions">' +
             '<button class="text-btn" type="button" data-quick-scan="' + escapeHtml(folder) + '">Scan</button>' +
-            '<button class="icon-btn star-btn starred" type="button" data-unfav-folder="' + escapeHtml(folder) + '" aria-label="Remove favorite folder">' +
-              starSvg(true) +
+            '<button class="icon-btn icon-btn-sm star-btn starred" type="button" data-unfav-folder="' + escapeHtml(folder) + '" aria-label="Remove folder">' +
+              starSvg(true, 17) +
             '</button>' +
           '</div>' +
         '</div>'
@@ -610,7 +679,6 @@
           state.selectedFolders = [folder];
           if (bridge()) bridge().setSelectedFolders(JSON.stringify(state.selectedFolders));
           setTab('scan');
-          showToast('Folder selected. Choose a scan mode to start.');
         });
       });
 
@@ -625,7 +693,6 @@
       });
     }
 
-    // Bookmarked files
     const fileEmpty = el('fav-files-empty');
     const fileList = el('fav-files-list');
     el('fav-files-count').textContent = String(state.favoriteFiles.length);
@@ -637,24 +704,19 @@
       fileList.classList.remove('hidden');
       fileList.innerHTML = state.favoriteFiles.map((file) => {
         const thumbHtml = (file.category === 'photos' && file.thumbUrl)
-          ? '<img src="' + escapeHtml(file.thumbUrl) + '" alt="" loading="lazy" />'
+          ? '<img src="' + escapeHtml(file.thumbUrl) + '" alt="" loading="lazy" decoding="async" />'
           : categorySvg(file.category);
         return (
-          '<div class="list-row" style="display:flex;align-items:center;gap:10px" data-saved-path="' + escapeHtml(file.path) + '">' +
-            '<div class="thumb-box">' + thumbHtml + '</div>' +
-            '<div class="file-info">' +
+          '<div class="list-row saved-file-row" data-saved-path="' + escapeHtml(file.path) + '">' +
+            '<button type="button" class="thumb-box thumb-btn thumb-box-bin" data-open-saved="' + escapeHtml(file.path) + '" aria-label="Open ' + escapeHtml(file.name) + '">' + thumbHtml + '</button>' +
+            '<div class="file-info" data-open-saved="' + escapeHtml(file.path) + '">' +
               '<div class="file-name">' + escapeHtml(file.name) + '</div>' +
               '<div class="file-path">' + escapeHtml(file.parentPath) + '</div>' +
               '<div class="file-sub tabular">' + formatBytes(file.size) + ' · ' + escapeHtml(formatDate(file.lastModified)) + '</div>' +
             '</div>' +
-            '<div class="row-actions">' +
-              '<button class="icon-btn" type="button" data-open-saved="' + escapeHtml(file.path) + '" aria-label="Open file">' +
-                '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>' +
-              '</button>' +
-              '<button class="icon-btn star-btn starred" type="button" data-unfav-file="' + escapeHtml(file.path) + '" aria-label="Remove bookmark">' +
-                starSvg(true) +
-              '</button>' +
-            '</div>' +
+            '<button class="icon-btn icon-btn-sm star-btn starred" type="button" data-unfav-file="' + escapeHtml(file.path) + '" aria-label="Remove bookmark">' +
+              starSvg(true, 17) +
+            '</button>' +
           '</div>'
         );
       }).join('');
@@ -679,7 +741,7 @@
           const path = btn.getAttribute('data-unfav-file');
           if (bridge() && bridge().removeFavoriteFile) {
             bridge().removeFavoriteFile(path);
-            showToast('Bookmark removed.');
+            showToast('Removed');
             refreshSavedView();
           }
         });
@@ -691,25 +753,32 @@
 
   function toggleFileSelection(group, file, shouldSelect, checkboxEl) {
     if (shouldSelect) {
-      const selectedCountInGroup = group.files.filter((f) => state.selectedPaths.has(f.path)).length;
-      if (selectedCountInGroup >= group.files.length - 1) {
-        if (checkboxEl) checkboxEl.checked = false;
-        showToast('At least one copy in every group must stay.');
-        return;
+      if (!state.fullGroupDeleteIds.has(group.id)) {
+        const selectedCountInGroup = group.files.filter((f) => state.selectedPaths.has(f.path)).length;
+        if (selectedCountInGroup >= group.files.length - 1) {
+          if (checkboxEl) checkboxEl.checked = false;
+          showToast('Use "Delete group" to remove all copies');
+          return;
+        }
       }
       state.selectedPaths.add(file.path);
       state.selectedBytesMap.set(file.path, file.size);
     } else {
       state.selectedPaths.delete(file.path);
       state.selectedBytesMap.delete(file.path);
+      if (state.fullGroupDeleteIds.has(group.id)) {
+        state.fullGroupDeleteIds.delete(group.id);
+        const card = el('groups-container').querySelector('[data-group-id="' + CSS.escape(group.id) + '"]');
+        const headerCb = card ? card.querySelector('.group-delete-checkbox') : null;
+        if (headerCb) headerCb.checked = false;
+      }
     }
     updateRowSelectionVisual(file.path, shouldSelect);
     renderSelectionBar();
   }
 
   function updateRowSelectionVisual(path, isSelected) {
-    const rows = el('groups-container').querySelectorAll('.file-row');
-    rows.forEach((row) => {
+    el('groups-container').querySelectorAll('.file-row').forEach((row) => {
       if (row.dataset.path === path) {
         row.classList.toggle('selected', isSelected);
         const cb = row.querySelector('input[type="checkbox"]');
@@ -724,6 +793,7 @@
   }
 
   function applyAutoSelect(mode, preferredFolder) {
+    state.fullGroupDeleteIds.clear();
     if (mode === 'clear') {
       state.selectedPaths.clear();
       state.selectedBytesMap.clear();
@@ -745,7 +815,7 @@
     state.autoSelectTotalBytes = data.totalBytes || 0;
     loadGroups(true);
     renderSelectionBar();
-    showToast((data.paths || []).length + ' file' + ((data.paths || []).length === 1 ? '' : 's') + ' selected (bookmarks kept safe).');
+    showToast((data.paths || []).length + ' selected');
   }
 
   function computeSelectedBytes() {
@@ -771,8 +841,8 @@
       const count = state.selectedPaths.size;
       const bytes = computeSelectedBytes();
       el('selection-count').textContent = count + ' selected';
-      el('selection-bytes').textContent = formatBytes(bytes) + ' to be freed';
-      actionsEl.innerHTML = '<button id="btn-move-to-bin" class="btn btn-primary" type="button">Move to bin</button>';
+      el('selection-bytes').textContent = formatBytes(bytes);
+      actionsEl.innerHTML = '<button id="btn-move-to-bin" class="btn btn-primary btn-sm" type="button">Move to bin</button>';
       el('btn-move-to-bin').addEventListener('click', confirmMoveToBin);
       bar.classList.remove('hidden');
     } else if (state.activeTab === 'bin' && state.selectedBinIds.size > 0) {
@@ -783,8 +853,8 @@
       el('selection-count').textContent = count + ' selected';
       el('selection-bytes').textContent = formatBytes(bytes);
       actionsEl.innerHTML =
-        '<button id="btn-bin-restore" class="btn btn-secondary" type="button">Restore</button>' +
-        '<button id="btn-bin-delete" class="btn btn-danger" type="button">Delete</button>';
+        '<button id="btn-bin-restore" class="btn btn-secondary btn-sm" type="button">Restore</button>' +
+        '<button id="btn-bin-delete" class="btn btn-danger btn-sm" type="button">Delete</button>';
       el('btn-bin-restore').addEventListener('click', handleRestoreSelected);
       el('btn-bin-delete').addEventListener('click', confirmDeleteForeverSelected);
       bar.classList.remove('hidden');
@@ -812,27 +882,36 @@
     const count = state.selectedPaths.size;
     if (count === 0) return;
     const bytes = computeSelectedBytes();
+    const fullCount = state.fullGroupDeleteIds.size;
+    const fullNote = fullCount > 0
+      ? ' ' + fullCount + ' full group' + (fullCount === 1 ? '' : 's') + ' will be removed completely.'
+      : '';
     openConfirm(
-      'Move ' + count + ' file' + (count === 1 ? '' : 's') + ' to recycle bin?',
-      'This will free ' + formatBytes(bytes) + ' once emptied. Kotlin re-verifies full SHA-256 against the kept copy before moving each file.',
+      'Move ' + count + ' to recycle bin?',
+      formatBytes(bytes) + '.' + fullNote,
       'Move to bin',
-      false,
+      fullCount > 0,
       () => {
         if (!bridge()) return;
         const paths = Array.from(state.selectedPaths);
-        const res = safeParse(bridge().moveToRecycleBin(JSON.stringify(paths)), null);
+        const fullGroupIds = Array.from(state.fullGroupDeleteIds);
+        const rawRes = bridge().moveToRecycleBinWithOptions
+          ? bridge().moveToRecycleBinWithOptions(JSON.stringify(paths), JSON.stringify(fullGroupIds))
+          : bridge().moveToRecycleBin(JSON.stringify(paths));
+        const res = safeParse(rawRes, null);
         state.selectedPaths.clear();
         state.selectedBytesMap.clear();
+        state.fullGroupDeleteIds.clear();
         state.autoSelectTotalBytes = 0;
 
         if (!res) {
-          showToast('Could not complete the operation.');
+          showToast('Operation failed');
           return;
         }
         const failBanner = el('results-failure-banner');
         const notes = [];
         if (res.preservedCopies && res.preservedCopies.length > 0) {
-          notes.push('Kept ' + res.preservedCopies.length + ' extra cop' + (res.preservedCopies.length === 1 ? 'y' : 'ies') + ' so every group retains at least one file.');
+          notes.push('Kept ' + res.preservedCopies.length + ' cop' + (res.preservedCopies.length === 1 ? 'y' : 'ies') + ' for safety.');
         }
         if (res.failures && res.failures.length > 0) {
           notes.push(res.failures.length + ' skipped: ' + res.failures.map((f) => f.path.split('/').pop() + ' (' + f.reason + ')').join('; '));
@@ -848,7 +927,7 @@
         syncFavoritesFromBridge();
         loadGroups(true);
         renderSelectionBar();
-        showToast('Moved ' + res.movedCount + ' file' + (res.movedCount === 1 ? '' : 's') + ' (' + formatBytes(res.freedBytes) + ') to recycle bin.');
+        showToast('Moved ' + res.movedCount + ' (' + formatBytes(res.freedBytes) + ')');
       }
     );
   }
@@ -863,7 +942,7 @@
     });
 
     el('bin-summary-text').textContent = state.binItems.length === 0
-      ? 'Recycle bin is empty'
+      ? 'Empty'
       : state.binItems.length + ' item' + (state.binItems.length === 1 ? '' : 's') + ' · ' + formatBytes(state.binTotalBytes);
     el('btn-empty-bin').classList.toggle('hidden', state.binItems.length === 0);
     el('bin-empty').classList.toggle('hidden', state.binItems.length > 0);
@@ -873,18 +952,24 @@
     listEl.innerHTML = state.binItems.map((item) => {
       const checked = state.selectedBinIds.has(item.id);
       const thumbHtml = (item.category === 'photos' && item.thumbUrl)
-        ? '<img src="' + escapeHtml(item.thumbUrl) + '" alt="" loading="lazy" />'
+        ? '<img src="' + escapeHtml(item.thumbUrl) + '" alt="" loading="lazy" decoding="async" />'
         : categorySvg(item.category);
+      const originalDate = item.originalLastModified ? formatDate(item.originalLastModified) : 'Unknown';
+      const deletedDate = item.deletedAt ? formatDate(item.deletedAt) : 'Unknown';
       return (
         '<div class="bin-row' + (checked ? ' selected' : '') + '" data-bin-id="' + escapeHtml(item.id) + '">' +
           '<label class="check-hitbox" aria-label="Select ' + escapeHtml(item.fileName) + '">' +
             '<input type="checkbox" ' + (checked ? 'checked' : '') + ' />' +
           '</label>' +
-          '<div class="thumb-box">' + thumbHtml + '</div>' +
+          '<div class="thumb-box thumb-box-bin">' + thumbHtml + '</div>' +
           '<div class="file-info">' +
             '<div class="file-name">' + escapeHtml(item.fileName) + '</div>' +
             '<div class="file-path">' + escapeHtml(item.originalPath) + '</div>' +
-            '<div class="file-sub tabular">' + formatBytes(item.size) + ' · ' + escapeHtml(formatDate(item.deletedAt)) + ' · Volume: ' + escapeHtml(item.volumeRoot) + '</div>' +
+            '<div class="file-sub tabular">' + formatBytes(item.size) + '</div>' +
+            '<div class="bin-dates">' +
+              '<span><strong>Original date:</strong> ' + escapeHtml(originalDate) + '</span>' +
+              '<span><strong>Deleted on:</strong> ' + escapeHtml(deletedDate) + '</span>' +
+            '</div>' +
           '</div>' +
         '</div>'
       );
@@ -926,7 +1011,7 @@
       const notes = [];
       const renamed = (res.restored || []).filter((r) => r.renamedOnConflict);
       if (renamed.length > 0) {
-        notes.push('Renamed ' + renamed.length + ' file' + (renamed.length === 1 ? '' : 's') + ' to avoid overwriting an existing file.');
+        notes.push('Renamed ' + renamed.length + ' to avoid overwrite.');
       }
       if (res.failures && res.failures.length > 0) {
         notes.push('Failed: ' + res.failures.map((f) => f.path.split('/').pop() + ' (' + f.reason + ')').join('; '));
@@ -938,7 +1023,7 @@
       } else {
         banner.classList.add('hidden');
       }
-      showToast('Restored ' + (res.restored ? res.restored.length : 0) + ' file' + ((res.restored && res.restored.length === 1) ? '' : 's') + '.');
+      showToast('Restored ' + (res.restored ? res.restored.length : 0));
     }
     refreshBin();
   }
@@ -947,9 +1032,9 @@
     const count = state.selectedBinIds.size;
     if (count === 0) return;
     openConfirm(
-      'Delete ' + count + ' file' + (count === 1 ? '' : 's') + ' forever?',
-      'This permanently removes the selected files from the recycle bin and cannot be undone.',
-      'Delete forever',
+      'Delete ' + count + ' permanently?',
+      'This cannot be undone.',
+      'Delete',
       true,
       () => {
         if (!bridge()) return;
@@ -964,7 +1049,7 @@
         } else {
           banner.classList.add('hidden');
         }
-        if (res) showToast('Deleted ' + res.deletedCount + ' file' + (res.deletedCount === 1 ? '' : 's') + ' permanently.');
+        if (res) showToast('Deleted ' + res.deletedCount);
         refreshBin();
       }
     );
@@ -974,7 +1059,7 @@
     if (state.binItems.length === 0) return;
     openConfirm(
       'Empty recycle bin?',
-      'All ' + state.binItems.length + ' items (' + formatBytes(state.binTotalBytes) + ') will be permanently deleted. This cannot be undone.',
+      state.binItems.length + ' items (' + formatBytes(state.binTotalBytes) + ') will be deleted permanently.',
       'Empty bin',
       true,
       () => {
@@ -983,70 +1068,106 @@
         state.selectedBinIds.clear();
         if (res && res.failures && res.failures.length > 0) {
           const banner = el('bin-feedback-banner');
-          banner.textContent = 'Some files could not be deleted: ' + res.failures.map((f) => f.reason).join('; ');
+          banner.textContent = res.failures.map((f) => f.reason).join('; ');
           banner.classList.add('notice-danger');
           banner.classList.remove('hidden');
         } else {
           el('bin-feedback-banner').classList.add('hidden');
         }
-        if (res) showToast('Deleted ' + res.deletedCount + ' item' + (res.deletedCount === 1 ? '' : 's') + '.');
+        if (res) showToast('Bin emptied');
         refreshBin();
       }
     );
   }
 
   function openPreview(group, file) {
+    releasePreviewMedia();
     state.previewTarget = { group, file };
     el('preview-title').textContent = file.name;
     updatePreviewStar(state.favoriteFileSet.has(file.path));
     const body = el('preview-body');
+    body.className = 'preview-body';
     body.innerHTML = '';
 
     if (file.category === 'photos' && file.previewUrl) {
+      body.classList.add('preview-body--media');
       const img = document.createElement('img');
+      img.decoding = 'async';
       img.src = file.previewUrl;
       img.alt = file.name;
       img.addEventListener('error', () => {
-        body.innerHTML = '<div class="body-text-sm">Preview unavailable for this image format.</div>';
+        body.className = 'preview-body';
+        body.innerHTML = '<div class="meta-text">Preview unavailable</div>';
       });
       body.appendChild(img);
     } else if (file.category === 'videos' && file.previewUrl) {
+      body.classList.add('preview-body--media');
       const video = document.createElement('video');
-      video.src = file.previewUrl;
       video.controls = true;
       video.playsInline = true;
+      video.preload = 'metadata';
+      video.setAttribute('controlsList', 'nodownload');
+      video.src = file.previewUrl;
+      video.addEventListener('error', () => {
+        body.className = 'preview-body';
+        body.innerHTML = '<div class="meta-text">Preview unavailable</div>';
+      });
       body.appendChild(video);
     } else if (file.category === 'audio' && file.previewUrl) {
+      body.classList.add('preview-body--audio');
+      const iconWrap = document.createElement('div');
+      iconWrap.className = 'audio-stage-icon';
+      iconWrap.innerHTML = categorySvg('audio');
       const audio = document.createElement('audio');
-      audio.src = file.previewUrl;
       audio.controls = true;
+      audio.preload = 'metadata';
+      audio.setAttribute('controlsList', 'nodownload');
+      audio.src = file.previewUrl;
+      audio.addEventListener('error', () => {
+        body.className = 'preview-body';
+        body.innerHTML = '<div class="meta-text">Preview unavailable</div>';
+      });
+      body.appendChild(iconWrap);
       body.appendChild(audio);
     } else if (file.category === 'documents' && bridge() && /\.(txt|md|csv|json|xml|log)$/i.test(file.name)) {
+      body.classList.add('preview-body--text');
       const pre = document.createElement('pre');
       pre.className = 'preview-text';
-      pre.textContent = bridge().getTextPreview(file.path) || 'No text preview available.';
+      pre.textContent = bridge().getTextPreview(file.path) || 'No preview';
       body.appendChild(pre);
     } else {
       body.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:16px">' +
         categorySvg(file.category) +
-        '<span class="body-text-sm">Tap "Open with app" to view this file.</span>' +
+        '<span class="meta-text">Use "Open with" to view</span>' +
         '</div>';
     }
 
-    const hashPreview = group.hash ? group.hash.slice(0, 24) + (group.hash.length > 24 ? '…' : '') : 'N/A';
     el('preview-meta').innerHTML =
-      '<div><strong>Path:</strong> ' + escapeHtml(file.path) + '</div>' +
-      '<div class="tabular"><strong>Size:</strong> ' + formatBytes(file.size) + ' · <strong>Modified:</strong> ' + escapeHtml(formatDate(file.lastModified)) + '</div>' +
-      '<div><strong>Match key:</strong> <span style="font-family:ui-monospace,monospace">' + escapeHtml(hashPreview) + '</span></div>';
+      '<div>' + escapeHtml(file.path) + '</div>' +
+      '<div class="tabular">' + formatBytes(file.size) + ' · ' + escapeHtml(formatDate(file.lastModified)) + '</div>';
 
-    const selected = state.selectedPaths.has(file.path);
-    el('preview-toggle-select').textContent = selected ? 'Keep this copy' : 'Select for bin';
+    el('preview-toggle-select').textContent = state.selectedPaths.has(file.path) ? 'Keep' : 'Select';
     el('preview-modal').classList.remove('hidden');
   }
 
+  function releasePreviewMedia() {
+    const body = el('preview-body');
+    if (!body) return;
+    body.querySelectorAll('video, audio').forEach((media) => {
+      try {
+        media.pause();
+        media.removeAttribute('src');
+        media.load();
+      } catch (_) {
+        // ignore cleanup errors
+      }
+    });
+    body.innerHTML = '';
+  }
+
   function closePreview() {
+    releasePreviewMedia();
     el('preview-modal').classList.add('hidden');
-    el('preview-body').innerHTML = '';
     state.previewTarget = null;
   }
 
@@ -1065,8 +1186,8 @@
       list.innerHTML = state.excludedFolders.map((folder) => (
         '<div class="folder-item">' +
           '<span class="folder-path">' + escapeHtml(folder) + '</span>' +
-          '<button class="icon-btn" type="button" data-remove-excluded="' + escapeHtml(folder) + '" aria-label="Remove excluded folder">' +
-            '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
+          '<button class="icon-btn icon-btn-sm" type="button" data-remove-excluded="' + escapeHtml(folder) + '" aria-label="Remove excluded folder">' +
+            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
           '</button>' +
         '</div>'
       )).join('');
@@ -1104,7 +1225,6 @@
       if (bridge()) bridge().pickFolder('scan');
     });
 
-    // Bind all 4 scan mode buttons
     document.querySelectorAll('[data-scan-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         startScanWithMode(btn.getAttribute('data-scan-mode'));
@@ -1162,7 +1282,7 @@
       const cleared = bridge().clearHashCache();
       state.cacheCount = 0;
       renderSettingsView();
-      showToast('Cleared ' + cleared + ' cached hash' + (cleared === 1 ? '' : 'es') + '.');
+      showToast('Cleared ' + cleared);
     });
 
     el('confirm-cancel').addEventListener('click', closeConfirm);
@@ -1192,7 +1312,7 @@
       const { group, file } = state.previewTarget;
       const next = !state.selectedPaths.has(file.path);
       toggleFileSelection(group, file, next, null);
-      el('preview-toggle-select').textContent = state.selectedPaths.has(file.path) ? 'Keep this copy' : 'Select for bin';
+      el('preview-toggle-select').textContent = state.selectedPaths.has(file.path) ? 'Keep' : 'Select';
     });
 
     if ('IntersectionObserver' in window) {
@@ -1229,7 +1349,7 @@
         }
       } else if (eventName === 'folderPicked') {
         if (!payload || payload.error || !payload.path) {
-          showToast((payload && payload.error) || 'Could not use the selected folder.');
+          showToast((payload && payload.error) || 'Folder unavailable');
           return;
         }
         if (payload.purpose === 'scan') {
@@ -1241,7 +1361,7 @@
         } else if (payload.purpose === 'exclude') {
           if (bridge()) state.excludedFolders = safeParse(bridge().addExcludedFolder(payload.path), []);
           renderSettingsView();
-          showToast('Excluded folder added.');
+          showToast('Excluded');
         } else if (payload.purpose === 'keep_folder') {
           applyAutoSelect('keep_folder', payload.path);
         }

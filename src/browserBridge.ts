@@ -156,10 +156,16 @@ export class BrowserPreviewBridge {
     stage: 'walking',
     stageLabel: 'Scanning folders',
     currentFolder: '',
+    currentFile: '',
     filesScanned: 0,
     candidatesFound: 0,
     hashedCount: 0,
     hashTotal: 0,
+    bytesProcessed: 0,
+    bytesTotal: 0,
+    stageStep: 1,
+    stageTotal: 3,
+    isIndeterminate: false,
     percent: 0,
     groupCount: 0,
     totalWastedBytes: 0,
@@ -231,10 +237,16 @@ export class BrowserPreviewBridge {
       stage: 'walking',
       stageLabel: 'Scanning folders',
       currentFolder: '',
+      currentFile: '',
       filesScanned: 0,
       candidatesFound: 0,
       hashedCount: 0,
       hashTotal: 0,
+      bytesProcessed: 0,
+      bytesTotal: 0,
+      stageStep: 1,
+      stageTotal: 3,
+      isIndeterminate: false,
       percent: 0,
       groupCount: 0,
       totalWastedBytes: 0,
@@ -313,6 +325,7 @@ export class BrowserPreviewBridge {
       return;
     }
 
+    const stageTotal = scanMode === 'mixed' ? 3 : scanMode === 'size_only' ? 1 : 2;
     this.paused = false;
     this.cancelled = false;
     this.groups = [];
@@ -327,6 +340,9 @@ export class BrowserPreviewBridge {
         });
       });
 
+      const skippedCount = this.loadedFiles.length - activeFiles.length;
+      const totalActiveBytes = activeFiles.reduce((s, f) => s + f.size, 0);
+
       this.progress = {
         state: 'scanning',
         scanMode,
@@ -334,40 +350,107 @@ export class BrowserPreviewBridge {
         stage: 'walking',
         stageLabel: 'Scanning folders',
         currentFolder: activeFiles[0]?.parentPath || '/storage/emulated/0/Selected',
-        filesScanned: activeFiles.length,
+        currentFile: '',
+        filesScanned: 0,
         candidatesFound: 0,
         hashedCount: 0,
         hashTotal: 0,
-        percent: 12,
+        bytesProcessed: 0,
+        bytesTotal: totalActiveBytes,
+        stageStep: 1,
+        stageTotal,
+        isIndeterminate: true,
+        percent: 0,
         groupCount: 0,
         totalWastedBytes: 0,
         cacheHits: 0,
-        skippedCount: this.loadedFiles.length - activeFiles.length,
+        skippedCount,
         errorMessage: null,
       };
       this.dispatch('scanProgress', this.progress);
 
       const bySize = new Map<number, RealEntry[]>();
-      for (const entry of activeFiles) {
+      let discoveredBytes = 0;
+      for (let i = 0; i < activeFiles.length; i++) {
         await this.checkpoint();
+        const entry = activeFiles[i];
         const arr = bySize.get(entry.size) || [];
         arr.push(entry);
         bySize.set(entry.size, arr);
+        discoveredBytes += entry.size;
+        if (i === activeFiles.length - 1 || (i + 1) % 25 === 0) {
+          this.progress = {
+            ...this.progress,
+            currentFolder: entry.parentPath,
+            currentFile: entry.name,
+            filesScanned: i + 1,
+            bytesProcessed: discoveredBytes,
+            isIndeterminate: true,
+            percent: 0,
+          };
+          this.dispatch('scanProgress', this.progress);
+        }
       }
 
       if (scanMode === 'size_only') {
         const sizeBuckets = new Map<string, RealEntry[]>();
+        const totalBuckets = Math.max(1, bySize.size);
+        let processedBuckets = 0;
+        let groupedBytes = 0;
         for (const [sz, list] of bySize.entries()) {
+          await this.checkpoint();
           sizeBuckets.set(`size:${sz}`, list);
+          processedBuckets++;
+          groupedBytes += sz * list.length;
+          if (processedBuckets === totalBuckets || processedBuckets % 20 === 0) {
+            this.progress = {
+              ...this.progress,
+              stage: 'size_match',
+              stageLabel: 'Grouping by file size',
+              currentFolder: list[0]?.parentPath || '',
+              currentFile: list[0]?.name || '',
+              candidatesFound: activeFiles.length,
+              hashedCount: processedBuckets,
+              hashTotal: totalBuckets,
+              bytesProcessed: groupedBytes,
+              bytesTotal: totalActiveBytes,
+              stageStep: 1,
+              stageTotal: 1,
+              isIndeterminate: false,
+              percent: Math.min(99, Math.round((processedBuckets / totalBuckets) * 99)),
+            };
+            this.dispatch('scanProgress', this.progress);
+          }
         }
         this.groups = this.buildGroups(sizeBuckets, 'size_only');
       } else if (scanMode === 'full_hash') {
         const byFull = new Map<string, RealEntry[]>();
+        const totalBytes = Math.max(1, totalActiveBytes);
+        let bytesProcessed = 0;
         for (let i = 0; i < activeFiles.length; i++) {
           await this.checkpoint();
           const entry = activeFiles[i];
           const key = `${entry.path}|${entry.size}|${entry.lastModified}`;
           const cached = this.cache.get(key);
+          this.progress = {
+            ...this.progress,
+            stage: 'full_hash',
+            stageLabel: 'Verifying SHA-256 checksums',
+            currentFolder: entry.parentPath,
+            currentFile: entry.name,
+            candidatesFound: activeFiles.length,
+            hashedCount: i,
+            hashTotal: activeFiles.length,
+            bytesProcessed,
+            bytesTotal: totalActiveBytes,
+            stageStep: 2,
+            stageTotal,
+            isIndeterminate: false,
+            percent: Math.min(99, Math.round((bytesProcessed / totalBytes) * 99)),
+            cacheHits,
+          };
+          this.dispatch('scanProgress', this.progress);
+
           let fHash: string;
           if (cached?.full) {
             cacheHits++;
@@ -376,6 +459,7 @@ export class BrowserPreviewBridge {
             fHash = await sha256(await entry.fileObj.arrayBuffer());
             this.cache.set(key, { ...cached, full: fHash });
           }
+          bytesProcessed += entry.size;
           entry.fullHash = fHash;
           const bucket = byFull.get(fHash) || [];
           bucket.push(entry);
@@ -383,14 +467,10 @@ export class BrowserPreviewBridge {
 
           this.progress = {
             ...this.progress,
-            stage: 'full_hash',
-            stageLabel: 'Verifying SHA-256 checksums',
-            currentFolder: entry.parentPath,
-            candidatesFound: activeFiles.length,
             hashedCount: i + 1,
-            hashTotal: activeFiles.length,
+            bytesProcessed,
             cacheHits,
-            percent: 15 + Math.round(((i + 1) / Math.max(1, activeFiles.length)) * 83),
+            percent: Math.min(99, Math.round((bytesProcessed / totalBytes) * 99)),
           };
           this.dispatch('scanProgress', this.progress);
         }
@@ -399,13 +479,37 @@ export class BrowserPreviewBridge {
         // Stage 2 (used by partial_hash and mixed)
         const sizeCandidates = Array.from(bySize.values()).filter((list) => list.length >= 2).flat();
         const byPartial = new Map<string, RealEntry[]>();
-        const endPct = scanMode === 'partial_hash' ? 98 : 50;
+        const partialTotalBytes = sizeCandidates.reduce((s, f) => s + Math.min(f.size, FULL_THRESHOLD), 0);
+        const partialTotalDenom = Math.max(1, partialTotalBytes);
+        const stageEndPct = scanMode === 'partial_hash' ? 99 : 35;
+        let partialBytesDone = 0;
 
         for (let i = 0; i < sizeCandidates.length; i++) {
           await this.checkpoint();
           const entry = sizeCandidates[i];
+          const weight = Math.min(entry.size, FULL_THRESHOLD);
           const key = `${entry.path}|${entry.size}|${entry.lastModified}`;
           const cached = this.cache.get(key);
+
+          this.progress = {
+            ...this.progress,
+            stage: 'partial_hash',
+            stageLabel: 'Comparing file heads & tails',
+            currentFolder: entry.parentPath,
+            currentFile: entry.name,
+            candidatesFound: sizeCandidates.length,
+            hashedCount: i,
+            hashTotal: sizeCandidates.length,
+            bytesProcessed: partialBytesDone,
+            bytesTotal: partialTotalBytes,
+            stageStep: 2,
+            stageTotal,
+            isIndeterminate: false,
+            percent: Math.min(stageEndPct, Math.round((partialBytesDone / partialTotalDenom) * stageEndPct)),
+            cacheHits,
+          };
+          this.dispatch('scanProgress', this.progress);
+
           let pHash: string;
           if (cached?.partial) {
             cacheHits++;
@@ -414,6 +518,7 @@ export class BrowserPreviewBridge {
             pHash = await partialHash(entry.fileObj);
             this.cache.set(key, { ...cached, partial: pHash });
           }
+          partialBytesDone += weight;
           entry.partialHash = pHash;
           const bucketKey = `partial:${pHash}`;
           const bucket = byPartial.get(bucketKey) || [];
@@ -422,14 +527,10 @@ export class BrowserPreviewBridge {
 
           this.progress = {
             ...this.progress,
-            stage: 'partial_hash',
-            stageLabel: 'Comparing file heads & tails',
-            currentFolder: entry.parentPath,
-            candidatesFound: sizeCandidates.length,
             hashedCount: i + 1,
-            hashTotal: sizeCandidates.length,
+            bytesProcessed: partialBytesDone,
             cacheHits,
-            percent: 15 + Math.round(((i + 1) / Math.max(1, sizeCandidates.length)) * (endPct - 15)),
+            percent: Math.min(stageEndPct, Math.round((partialBytesDone / partialTotalDenom) * stageEndPct)),
           };
           this.dispatch('scanProgress', this.progress);
         }
@@ -439,11 +540,35 @@ export class BrowserPreviewBridge {
         } else {
           const partialCandidates = Array.from(byPartial.values()).filter((list) => list.length >= 2).flat();
           const byFull = new Map<string, RealEntry[]>();
+          const fullTotalBytes = partialCandidates.reduce((s, f) => s + f.size, 0);
+          const fullTotalDenom = Math.max(1, fullTotalBytes);
+          let fullBytesDone = 0;
+
           for (let i = 0; i < partialCandidates.length; i++) {
             await this.checkpoint();
             const entry = partialCandidates[i];
             const key = `${entry.path}|${entry.size}|${entry.lastModified}`;
             const cached = this.cache.get(key);
+
+            this.progress = {
+              ...this.progress,
+              stage: 'full_hash',
+              stageLabel: 'Verifying SHA-256 checksums',
+              currentFolder: entry.parentPath,
+              currentFile: entry.name,
+              candidatesFound: partialCandidates.length,
+              hashedCount: i,
+              hashTotal: partialCandidates.length,
+              bytesProcessed: fullBytesDone,
+              bytesTotal: fullTotalBytes,
+              stageStep: 3,
+              stageTotal: 3,
+              isIndeterminate: false,
+              percent: Math.min(99, 35 + Math.round((fullBytesDone / fullTotalDenom) * 64)),
+              cacheHits,
+            };
+            this.dispatch('scanProgress', this.progress);
+
             let fHash: string;
             if (cached?.full) {
               cacheHits++;
@@ -452,6 +577,7 @@ export class BrowserPreviewBridge {
               fHash = await sha256(await entry.fileObj.arrayBuffer());
               this.cache.set(key, { ...cached, full: fHash });
             }
+            fullBytesDone += entry.size;
             entry.fullHash = fHash;
             const bucket = byFull.get(fHash) || [];
             bucket.push(entry);
@@ -459,14 +585,10 @@ export class BrowserPreviewBridge {
 
             this.progress = {
               ...this.progress,
-              stage: 'full_hash',
-              stageLabel: 'Verifying SHA-256 checksums',
-              currentFolder: entry.parentPath,
-              candidatesFound: partialCandidates.length,
               hashedCount: i + 1,
-              hashTotal: partialCandidates.length,
+              bytesProcessed: fullBytesDone,
               cacheHits,
-              percent: 50 + Math.round(((i + 1) / Math.max(1, partialCandidates.length)) * 48),
+              percent: Math.min(99, 35 + Math.round((fullBytesDone / fullTotalDenom) * 64)),
             };
             this.dispatch('scanProgress', this.progress);
           }
@@ -483,6 +605,10 @@ export class BrowserPreviewBridge {
         stage: 'done',
         stageLabel: 'Finished',
         currentFolder: '',
+        currentFile: '',
+        stageStep: stageTotal,
+        stageTotal,
+        isIndeterminate: false,
         groupCount: this.groups.length,
         totalWastedBytes,
         cacheHits,
@@ -492,7 +618,7 @@ export class BrowserPreviewBridge {
       this.emitSummary();
     } catch (err) {
       if ((err as Error).message === 'CANCELLED') {
-        this.progress = { ...this.progress, state: 'cancelled' };
+        this.progress = { ...this.progress, state: 'cancelled', isIndeterminate: false };
       } else {
         this.progress = {
           ...this.progress,
@@ -595,7 +721,8 @@ export class BrowserPreviewBridge {
           categoryCounts: counts,
           offset,
           hasMore: offset + slice.length < filtered.length,
-          groups: slice.map((g) => ({
+          groups: slice.map((g, idx) => ({
+            indexNumber: offset + idx + 1,
             id: g.id,
             hash: g.hash,
             matchMode: g.matchMode,
@@ -698,7 +825,11 @@ export class BrowserPreviewBridge {
         return JSON.stringify(this.favoriteFolders);
       },
       moveToRecycleBin: (pathsJson: string) => {
+        return this.api().moveToRecycleBinWithOptions(pathsJson, '[]');
+      },
+      moveToRecycleBinWithOptions: (pathsJson: string, allowFullGroupIdsJson: string) => {
         const req = new Set<string>(JSON.parse(pathsJson || '[]'));
+        const allowedFullIds = new Set<string>(JSON.parse(allowFullGroupIdsJson || '[]'));
         const preservedCopies: string[] = [];
         const moved = new Set<string>();
         let freedBytes = 0;
@@ -707,7 +838,7 @@ export class BrowserPreviewBridge {
           const inGroup = g.files.filter((f) => req.has(f.path));
           if (inGroup.length === 0) continue;
           let allowed = inGroup;
-          if (inGroup.length === g.files.length) {
+          if (inGroup.length === g.files.length && !allowedFullIds.has(g.id)) {
             const oldest = [...g.files].sort((a, b) => a.lastModified - b.lastModified)[0];
             preservedCopies.push(oldest.path);
             allowed = inGroup.filter((f) => f.path !== oldest.path);

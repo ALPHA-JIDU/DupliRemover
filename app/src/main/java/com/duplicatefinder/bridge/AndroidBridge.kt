@@ -160,7 +160,9 @@ class AndroidBridge(
         response.put("offset", safeOffset)
         response.put("hasMore", safeOffset + slice.size < filtered.size)
         response.put("groups", JSONArray().apply {
-            slice.forEach { put(groupToJson(it, favPaths)) }
+            slice.forEachIndexed { idx, group ->
+                put(groupToJson(group, favPaths, safeOffset + idx + 1))
+            }
         })
         return response.toString()
     }
@@ -277,10 +279,16 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun moveToRecycleBin(pathsJson: String): String {
+        return moveToRecycleBinWithOptions(pathsJson, "[]")
+    }
+
+    @JavascriptInterface
+    fun moveToRecycleBinWithOptions(pathsJson: String, allowFullGroupIdsJson: String): String {
         val requested = parseStringArray(pathsJson).toSet()
+        val allowedFullGroupIds = parseStringArray(allowFullGroupIdsJson).toSet()
         val currentGroups = ScanRepository.groups
 
-        val plan = safetyPolicy.validateRemoval(currentGroups, requested)
+        val plan = safetyPolicy.validateRemoval(currentGroups, requested, allowedFullGroupIds)
         val failures = plan.failures.toMutableList()
         val movedPaths = HashSet<String>()
         var freedBytes = 0L
@@ -492,10 +500,16 @@ class AndroidBridge(
             put("stage", p.stage.id)
             put("stageLabel", p.stage.label)
             put("currentFolder", p.currentFolder)
+            put("currentFile", p.currentFile)
             put("filesScanned", p.filesScanned)
             put("candidatesFound", p.candidatesFound)
             put("hashedCount", p.hashedCount)
             put("hashTotal", p.hashTotal)
+            put("bytesProcessed", p.bytesProcessed)
+            put("bytesTotal", p.bytesTotal)
+            put("stageStep", p.stageStep)
+            put("stageTotal", p.stageTotal)
+            put("isIndeterminate", p.isIndeterminate)
             put("percent", p.percent)
             put("groupCount", p.groupCount)
             put("totalWastedBytes", p.totalWastedBytes)
@@ -505,9 +519,10 @@ class AndroidBridge(
         }
     }
 
-    private fun groupToJson(group: DuplicateGroup, favPaths: Set<String>): JSONObject {
+    private fun groupToJson(group: DuplicateGroup, favPaths: Set<String>, indexNumber: Int): JSONObject {
         return JSONObject().apply {
             put("id", group.id)
+            put("indexNumber", indexNumber)
             put("hash", group.hash)
             put("matchMode", group.matchMode.id)
             put("matchModeLabel", group.matchMode.label)

@@ -9,36 +9,27 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top App Bar -->
     <header class="topbar">
       <div class="topbar-title" id="topbar-title">Duplicate Finder</div>
       <div class="topbar-meta" id="topbar-meta"></div>
     </header>
 
-    <!-- Main Scrollable Viewport -->
     <main class="main-content" id="main-content">
 
       <!-- Permission Gate View -->
       <section id="view-permission" class="view hidden" aria-label="Storage permission required">
         <div class="surface-card permission-card">
           <div class="permission-icon" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
               <path d="M12 10v4"/>
               <path d="M12 17h.01"/>
             </svg>
           </div>
-          <h1 class="heading-lg">All files access is needed</h1>
-          <p class="body-text">
-            Duplicate Finder compares files across your internal storage and SD card so it can detect exact copies and safely move selected ones into its recycle bin.
-          </p>
-          <ul class="clean-list">
-            <li>Everything stays on this phone. The app has no internet permission.</li>
-            <li>System folders (Android/data, Android/obb) and symlinks are always skipped.</li>
-            <li>At least one copy in every duplicate group is always protected.</li>
-          </ul>
+          <h1 class="heading-lg">Storage access required</h1>
+          <p class="body-text">Allow All files access to scan storage and manage duplicates offline.</p>
           <div id="permission-refused-note" class="notice-box hidden" role="status">
-            Access is still turned off. Tap Grant access below to open Android Settings, enable "Allow access to manage all files", and return here.
+            Permission is off. Enable "Allow access to manage all files" in Settings, then return.
           </div>
           <div class="stack-actions">
             <button id="btn-grant-permission" class="btn btn-primary btn-block" type="button">Grant access</button>
@@ -52,46 +43,44 @@
         <div class="section-block">
           <div class="section-header">
             <h2 class="heading-md">Storage</h2>
-            <span class="meta-text" id="scan-cache-meta"></span>
+            <span class="meta-text tabular" id="scan-cache-meta"></span>
           </div>
           <div id="volumes-list" class="surface-list"></div>
         </div>
 
         <div class="section-block">
           <div class="section-header">
-            <h2 class="heading-md">Scan scope</h2>
+            <h2 class="heading-md">Scope</h2>
             <button id="btn-add-scan-folder" class="text-btn" type="button">Pick folder</button>
           </div>
-          <div class="surface-card">
-            <p class="body-text-sm" id="scan-scope-desc">
-              All detected storage volumes will be scanned. Pick specific folders to narrow the scan.
-            </p>
+          <div class="surface-card surface-card-compact">
+            <div class="meta-text" id="scan-scope-desc">All storage</div>
             <div id="selected-folders-list" class="folder-list hidden"></div>
-            <div class="divider-top row-meta">
-              <span class="meta-text">Always skipped: Android/data · Android/obb · Recycle bin · symlinks · empty files</span>
-            </div>
           </div>
         </div>
 
-        <!-- Live Progress Panel -->
+        <!-- Live Real Progress -->
         <div id="scan-progress-card" class="section-block hidden">
           <div class="surface-card progress-card">
             <div class="progress-top">
-              <span class="heading-sm" id="progress-stage-label">Scanning folders</span>
-              <span class="tabular meta-strong" id="progress-percent">0%</span>
+              <div class="progress-heading">
+                <span class="heading-sm" id="progress-stage-label">Scanning</span>
+                <span class="meta-text tabular" id="progress-stage-step"></span>
+              </div>
+              <span class="tabular progress-percent" id="progress-percent">Indexing</span>
             </div>
-            <div class="meta-text" id="progress-mode-label"></div>
-            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-track">
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="progress-track">
               <div class="progress-fill" id="progress-fill"></div>
             </div>
-            <div class="progress-path" id="progress-folder"></div>
+            <div class="progress-subline tabular" id="progress-subline"></div>
+            <div class="progress-active-path" id="progress-active-path"></div>
             <div class="progress-stats">
               <div class="stat-cell">
-                <span class="stat-label">Files scanned</span>
+                <span class="stat-label">Scanned</span>
                 <span class="stat-value tabular" id="progress-files">0</span>
               </div>
               <div class="stat-cell">
-                <span class="stat-label">Cache hits</span>
+                <span class="stat-label">Cached</span>
                 <span class="stat-value tabular" id="progress-cache">0</span>
               </div>
               <div class="stat-cell">
@@ -107,73 +96,68 @@
           </div>
         </div>
 
-        <!-- Scan Completed Summary + Unlocked Scan Another -->
+        <!-- Summary -->
         <div id="scan-summary-card" class="section-block hidden">
           <div class="surface-card">
             <div class="row-between mb-8">
-              <span class="heading-sm" id="summary-heading">Scan complete</span>
+              <span class="heading-sm" id="summary-heading">Complete</span>
               <span class="meta-text" id="summary-mode-label"></span>
             </div>
             <div class="summary-grid">
               <div>
-                <div class="stat-label">Duplicate groups</div>
+                <div class="stat-label">Groups</div>
                 <div class="stat-value-lg tabular" id="summary-groups">0</div>
               </div>
               <div>
-                <div class="stat-label">Wasted space</div>
+                <div class="stat-label">Wasted</div>
                 <div class="stat-value-lg tabular" id="summary-wasted">0 B</div>
               </div>
             </div>
-            <p class="body-text-sm" id="summary-detail"></p>
+            <div class="meta-text tabular" id="summary-detail"></div>
             <div class="btn-row mt-12">
-              <button id="btn-view-results" class="btn btn-primary flex-1" type="button">Review duplicates</button>
+              <button id="btn-view-results" class="btn btn-primary flex-1" type="button">Review</button>
               <button id="btn-scan-another" class="btn btn-secondary flex-1" type="button">Scan another</button>
             </div>
           </div>
         </div>
 
-        <!-- 4 Scan Mode Buttons -->
+        <!-- 4 Scan Modes -->
         <div class="section-block" id="scan-cta-wrap">
-          <div class="section-header">
-            <h2 class="heading-md">Choose scan type</h2>
-          </div>
+          <h2 class="heading-md">Scan mode</h2>
           <div class="scan-modes-grid">
             <button id="btn-scan-stage1" class="mode-btn" data-scan-mode="size_only" type="button">
               <span class="mode-title">1. Size only</span>
-              <span class="mode-desc">Fastest · matches exact file size</span>
+              <span class="mode-desc">Exact file size</span>
             </button>
             <button id="btn-scan-stage2" class="mode-btn" data-scan-mode="partial_hash" type="button">
               <span class="mode-title">2. Head &amp; tail 64 KB</span>
-              <span class="mode-desc">Hashes first &amp; last 64 KB</span>
+              <span class="mode-desc">First &amp; last 64 KB hash</span>
             </button>
             <button id="btn-scan-stage3" class="mode-btn" data-scan-mode="full_hash" type="button">
               <span class="mode-title">3. Full SHA-256</span>
-              <span class="mode-desc">Checks every file byte-for-byte</span>
+              <span class="mode-desc">Byte-for-byte check</span>
             </button>
             <button id="btn-scan-mixed" class="mode-btn mode-btn-primary" data-scan-mode="mixed" type="button">
-              <span class="mode-title">All 3 stages (Mixed)</span>
-              <span class="mode-desc">Size → Head &amp; tail → Full SHA-256</span>
+              <span class="mode-title">All 3 stages</span>
+              <span class="mode-desc">Size → 64 KB → SHA-256</span>
             </button>
           </div>
-          <p class="meta-text" id="scan-safety-note">
-            Deleting from any scan mode still re-checks full SHA-256 before moving a file to the recycle bin.
-          </p>
         </div>
       </section>
 
       <!-- Results View -->
       <section id="view-results" class="view hidden" aria-label="Duplicate results">
         <div class="results-summary-bar">
-          <span class="meta-strong tabular" id="results-summary-text">No scan results yet</span>
+          <span class="meta-strong tabular" id="results-summary-text">0 groups</span>
           <div class="results-top-actions">
             <button id="btn-results-scan-another" class="text-btn hidden" type="button">Scan another</button>
             <label class="sort-control" aria-label="Sort duplicate groups">
               <span class="sr-only">Sort by</span>
               <select id="sort-select" class="select-input">
                 <option value="wasted">Most wasted</option>
-                <option value="size">Largest file</option>
-                <option value="date">Newest modified</option>
-                <option value="name">File name</option>
+                <option value="size">Largest</option>
+                <option value="date">Newest</option>
+                <option value="name">Name</option>
               </select>
             </label>
           </div>
@@ -191,42 +175,33 @@
         <div id="results-failure-banner" class="notice-box notice-danger hidden" role="alert"></div>
 
         <div id="results-empty" class="empty-state">
-          <h2 class="heading-md">No duplicate groups to show</h2>
-          <p class="body-text-sm" id="results-empty-desc">Run a scan to find duplicate files across your storage.</p>
+          <h2 class="heading-md">No duplicates</h2>
           <button id="btn-empty-go-scan" class="btn btn-secondary" type="button">Go to Scan</button>
         </div>
 
         <div id="groups-container" class="groups-list"></div>
         <div id="load-more-sentinel" class="load-more-wrap hidden">
-          <button id="btn-load-more" class="btn btn-secondary btn-block" type="button">Load more groups</button>
+          <button id="btn-load-more" class="btn btn-secondary btn-block" type="button">Load more</button>
         </div>
       </section>
 
-      <!-- Saved / Bookmarks & Favorites View -->
+      <!-- Saved View -->
       <section id="view-saved" class="view hidden" aria-label="Saved bookmarks and favorites">
         <div class="section-block">
           <div class="section-header">
-            <h2 class="heading-md">Favorite folders</h2>
+            <h2 class="heading-md">Folders</h2>
             <span class="meta-text tabular" id="fav-folders-count">0</span>
           </div>
-          <div id="fav-folders-empty" class="surface-card body-text-sm">
-            Star a picked folder on the Scan tab to save it here for quick scanning later.
-          </div>
+          <div id="fav-folders-empty" class="surface-card surface-card-compact meta-text">No saved folders</div>
           <div id="fav-folders-list" class="surface-list hidden"></div>
         </div>
 
         <div class="section-block">
           <div class="section-header">
-            <h2 class="heading-md">Bookmarked files</h2>
+            <h2 class="heading-md">Files</h2>
             <span class="meta-text tabular" id="fav-files-count">0</span>
           </div>
-          <p class="body-text-sm">
-            Bookmarked files are automatically protected when using Keep oldest or Keep newest.
-          </p>
-          <div id="fav-files-empty" class="empty-state">
-            <h3 class="heading-md">No bookmarked files yet</h3>
-            <p class="body-text-sm">Tap the star icon on any file in Results or Preview to bookmark it.</p>
-          </div>
+          <div id="fav-files-empty" class="surface-card surface-card-compact meta-text">No bookmarked files</div>
           <div id="fav-files-list" class="surface-list hidden"></div>
         </div>
       </section>
@@ -234,18 +209,14 @@
       <!-- Recycle Bin View -->
       <section id="view-bin" class="view hidden" aria-label="Recycle bin">
         <div class="results-summary-bar">
-          <span class="meta-strong tabular" id="bin-summary-text">Recycle bin is empty</span>
+          <span class="meta-strong tabular" id="bin-summary-text">Empty</span>
           <button id="btn-empty-bin" class="text-btn text-danger" type="button">Empty bin</button>
         </div>
-        <p class="body-text-sm mb-12">
-          Removed files stay on the same storage volume they came from. Restoring never overwrites an existing file.
-        </p>
 
         <div id="bin-feedback-banner" class="notice-box hidden" role="status"></div>
 
         <div id="bin-empty" class="empty-state">
-          <h2 class="heading-md">Nothing in the recycle bin</h2>
-          <p class="body-text-sm">Files moved from duplicate groups appear here until you restore or permanently delete them.</p>
+          <h2 class="heading-md">Bin is empty</h2>
         </div>
 
         <div id="bin-list" class="surface-list"></div>
@@ -254,8 +225,8 @@
       <!-- Settings View -->
       <section id="view-settings" class="view hidden" aria-label="Settings">
         <div class="section-block">
-          <h2 class="heading-md section-title-gap">Appearance</h2>
-          <div class="surface-card">
+          <h2 class="heading-md">Appearance</h2>
+          <div class="surface-card surface-card-compact">
             <div class="segmented" role="radiogroup" aria-label="Color theme">
               <button class="seg-btn" data-theme-choice="system" type="button" role="radio" aria-checked="true">System</button>
               <button class="seg-btn" data-theme-choice="light" type="button" role="radio" aria-checked="false">Light</button>
@@ -269,40 +240,23 @@
             <h2 class="heading-md">Excluded folders</h2>
             <button id="btn-add-excluded" class="text-btn" type="button">Add folder</button>
           </div>
-          <div class="surface-card">
-            <div id="excluded-empty" class="body-text-sm">
-              No custom excluded folders added. Android/data, Android/obb, and the recycle bin are always excluded.
-            </div>
+          <div class="surface-card surface-card-compact">
+            <div id="excluded-empty" class="meta-text">None</div>
             <div id="excluded-list" class="folder-list hidden"></div>
           </div>
         </div>
 
         <div class="section-block">
-          <h2 class="heading-md section-title-gap">Hash cache</h2>
-          <div class="surface-card row-between">
-            <div>
-              <div class="body-strong">Cached file hashes</div>
-              <div class="meta-text tabular" id="settings-cache-count">0 entries</div>
-            </div>
-            <button id="btn-clear-cache" class="btn btn-secondary" type="button">Clear cache</button>
-          </div>
-        </div>
-
-        <div class="section-block">
-          <h2 class="heading-md section-title-gap">Privacy &amp; safety</h2>
-          <div class="surface-card">
-            <ul class="clean-list">
-              <li>No internet permission, no ads, no analytics, no accounts.</li>
-              <li>Run Size only, Head &amp; tail 64 KB, Full SHA-256, or All 3 stages together.</li>
-              <li>Kotlin verifies every file and its kept copy with SHA-256 before moving anything.</li>
-              <li>Delete always moves to a per-volume recycle bin after confirmation.</li>
-            </ul>
+          <h2 class="heading-md">Hash cache</h2>
+          <div class="surface-card surface-card-compact row-between">
+            <span class="meta-strong tabular" id="settings-cache-count">0 entries</span>
+            <button id="btn-clear-cache" class="btn btn-secondary btn-sm" type="button">Clear</button>
           </div>
         </div>
       </section>
     </main>
 
-    <!-- Sticky Selection Action Bar (Results & Bin) -->
+    <!-- Sticky Selection Action Bar -->
     <div id="selection-bar" class="selection-bar hidden" role="region" aria-label="Selected files actions">
       <div class="selection-info">
         <span class="meta-strong tabular" id="selection-count">0 selected</span>
@@ -311,30 +265,30 @@
       <div class="selection-actions" id="selection-actions"></div>
     </div>
 
-    <!-- Bottom Tab Navigation (5 tabs) -->
+    <!-- Bottom Tab Navigation -->
     <nav class="bottom-nav" aria-label="Main navigation">
       <button class="nav-btn active" data-tab="scan" type="button">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="11" cy="11" r="7"/>
           <path d="m20 20-3.5-3.5"/>
         </svg>
         <span>Scan</span>
       </button>
       <button class="nav-btn" data-tab="results" type="button">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="9" y="9" width="12" height="12" rx="2"/>
           <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
         </svg>
         <span>Results</span>
       </button>
       <button class="nav-btn" data-tab="saved" type="button">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
         </svg>
         <span>Saved <span id="nav-saved-count" class="nav-count tabular"></span></span>
       </button>
       <button class="nav-btn" data-tab="bin" type="button">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 6h18"/>
           <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>
           <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>
@@ -342,7 +296,7 @@
         <span>Bin <span id="nav-bin-count" class="nav-count tabular"></span></span>
       </button>
       <button class="nav-btn" data-tab="settings" type="button">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3"/>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
         </svg>
@@ -354,7 +308,7 @@
   <!-- Confirmation Dialog Modal -->
   <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
     <div class="modal-sheet">
-      <h2 class="heading-md" id="confirm-title">Confirm action</h2>
+      <h2 class="heading-md" id="confirm-title">Confirm</h2>
       <p class="body-text" id="confirm-message"></p>
       <div class="modal-actions">
         <button id="confirm-cancel" class="btn btn-secondary flex-1" type="button">Cancel</button>
@@ -367,26 +321,25 @@
   <div id="preview-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
     <div class="modal-sheet modal-sheet-tall">
       <div class="row-between">
-        <h2 class="heading-sm truncate" id="preview-title">File preview</h2>
+        <h2 class="heading-sm preview-title" id="preview-title">Preview</h2>
         <div class="preview-header-actions">
           <button id="preview-favorite-btn" class="icon-btn star-btn" type="button" aria-label="Bookmark file">
-            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
           </button>
           <button id="preview-close" class="icon-btn" type="button" aria-label="Close preview">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
       </div>
       <div id="preview-body" class="preview-body"></div>
       <div id="preview-meta" class="preview-meta"></div>
       <div class="modal-actions">
-        <button id="preview-open-external" class="btn btn-secondary flex-1" type="button">Open with app</button>
-        <button id="preview-toggle-select" class="btn btn-primary flex-1" type="button">Select copy</button>
+        <button id="preview-open-external" class="btn btn-secondary flex-1" type="button">Open with</button>
+        <button id="preview-toggle-select" class="btn btn-primary flex-1" type="button">Select</button>
       </div>
     </div>
   </div>
 
-  <!-- Toast Message -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>

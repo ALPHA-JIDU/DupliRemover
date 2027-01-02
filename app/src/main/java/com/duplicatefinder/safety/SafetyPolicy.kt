@@ -15,10 +15,11 @@ data class ValidatedRemovalPlan(
 
 /**
  * Enforces safety invariants in Kotlin before any file can be moved to the recycle bin:
- * 1) At least one copy in every duplicate group must always remain untouched.
- * 2) Before removing a candidate, re-verify that it still exists, is unchanged (size, mtime),
- *    and matches the exact full SHA-256 hash of the verified kept copy (even if the group
- *    originated from a Size-only or Partial 64 KB scan).
+ * 1) By default, at least one copy in every duplicate group must always remain untouched.
+ * 2) A full group can only be removed when its group ID is explicitly listed in [allowedFullGroupIds].
+ * 3) Before removing any candidate, re-verify that it still exists, is unchanged (size, mtime),
+ *    and matches the exact full SHA-256 hash of either the verified kept copy (default mode) or
+ *    the group's verified full SHA-256 hash (full-group delete mode).
  */
 class SafetyPolicy(
     private val hasher: FileHasher = FileHasher()
@@ -48,7 +49,8 @@ class SafetyPolicy(
 
     fun validateRemoval(
         groups: List<DuplicateGroup>,
-        requestedPaths: Set<String>
+        requestedPaths: Set<String>,
+        allowedFullGroupIds: Set<String> = emptySet()
     ): ValidatedRemovalPlan {
         val approved = mutableListOf<Pair<DuplicateGroup, FileEntry>>()
         val preserved = mutableListOf<String>()
@@ -65,6 +67,50 @@ class SafetyPolicy(
             if (groupSelected.isEmpty()) continue
             groupSelected.forEach { matchedPaths.add(it.path) }
 
+            val allowFullDelete = group.id in allowedFullGroupIds && groupSelected.size == group.files.size
+            val hasFullExpectedHash = !group.hash.startsWith("size:") && !group.hash.startsWith("partial:")
+            val expectedFullHash = if (hasFullExpectedHash) group.hash else null
+
+            if (allowFullDelete) {
+                // Verify every file in the group is still unchanged and identical before allowing full-group removal.
+                val computedHashes = mutableListOf<Pair<FileEntry, String>>()
+                val groupFailures = mutableListOf<OperationFailure>()
+
+                for (candidate in groupSelected) {
+                    val (hash, reason) = hashAndVerifyUnchanged(candidate, expectedFullHash, group.size)
+                    if (reason != null || hash == null) {
+                        groupFailures.add(OperationFailure(candidate.path, reason ?: "Verification failed."))
+                    } else {
+                        computedHashes.add(candidate to hash)
+                    }
+                }
+
+                if (groupFailures.isNotEmpty()) {
+                    failures.addAll(groupFailures)
+                    continue
+                }
+
+                val firstHash = computedHashes.firstOrNull()?.second
+                val allMatch = firstHash != null && computedHashes.all { it.second.equals(firstHash, ignoreCase = true) }
+                if (!allMatch) {
+                    for (candidate in groupSelected) {
+                        failures.add(
+                            OperationFailure(
+                                path = candidate.path,
+                                reason = "Skipped full-group delete because files do not all share the same SHA-256 hash."
+                            )
+                        )
+                    }
+                    continue
+                }
+
+                for ((candidate, _) in computedHashes) {
+                    approved.add(group to candidate)
+                }
+                continue
+            }
+
+            // Default safe path: at least one copy must remain.
             val (allowedCandidates, forcedKeep) = enforceKeepOneInGroup(group, requestedPaths)
             if (forcedKeep != null) {
                 preserved.add(forcedKeep.path)
@@ -73,8 +119,6 @@ class SafetyPolicy(
 
             val allowedSet = allowedCandidates.map { it.path }.toSet()
             val keptCandidates = group.files.filter { it.path !in allowedSet }
-            val hasFullExpectedHash = !group.hash.startsWith("size:") && !group.hash.startsWith("partial:")
-            val expectedFullHash = if (hasFullExpectedHash) group.hash else null
 
             val verifiedKeptHash = findVerifiedKeptHash(keptCandidates, expectedFullHash, group.size)
             if (verifiedKeptHash == null) {
@@ -90,7 +134,7 @@ class SafetyPolicy(
             }
 
             for (candidate in allowedCandidates) {
-                val failureReason = verifyCandidateUnchanged(candidate, verifiedKeptHash, group.size)
+                val (_, failureReason) = hashAndVerifyUnchanged(candidate, verifiedKeptHash, group.size)
                 if (failureReason != null) {
                     failures.add(OperationFailure(candidate.path, failureReason))
                 } else {
@@ -119,53 +163,45 @@ class SafetyPolicy(
         expectedSize: Long
     ): String? {
         for (entry in keptCandidates) {
-            val file = File(entry.path)
-            if (!file.exists() || isSymlink(file) || !file.isFile || !file.canRead()) continue
-            if (file.length() != expectedSize || file.length() != entry.size) continue
-            if (file.lastModified() != entry.lastModified) continue
-            val liveHash = try {
-                hasher.fullHash(file)
-            } catch (_: Exception) {
-                continue
-            }
-            if (expectedFullHash == null || liveHash.equals(expectedFullHash, ignoreCase = true)) {
+            val (liveHash, reason) = hashAndVerifyUnchanged(entry, expectedFullHash, expectedSize)
+            if (reason == null && liveHash != null) {
                 return liveHash
             }
         }
         return null
     }
 
-    private fun verifyCandidateUnchanged(
+    private fun hashAndVerifyUnchanged(
         entry: FileEntry,
-        expectedFullHash: String,
+        expectedFullHash: String?,
         expectedSize: Long
-    ): String? {
+    ): Pair<String?, String?> {
         val file = File(entry.path)
         if (!file.exists()) {
-            return "File no longer exists."
+            return null to "File no longer exists."
         }
         if (isSymlink(file)) {
-            return "File is a symbolic link and was skipped."
+            return null to "File is a symbolic link and was skipped."
         }
         if (!file.isFile || !file.canRead()) {
-            return "File is not readable."
+            return null to "File is not readable."
         }
         val currentSize = file.length()
         if (currentSize != expectedSize || currentSize != entry.size) {
-            return "File size changed since scan."
+            return null to "File size changed since scan."
         }
         if (file.lastModified() != entry.lastModified) {
-            return "File modified time changed since scan."
+            return null to "File modified time changed since scan."
         }
         val actualHash = try {
             hasher.fullHash(file)
         } catch (e: Exception) {
-            return "Could not re-hash file: ${e.message ?: "I/O error"}"
+            return null to "Could not re-hash file: ${e.message ?: "I/O error"}"
         }
-        if (!actualHash.equals(expectedFullHash, ignoreCase = true)) {
-            return "File content SHA-256 does not match the kept copy."
+        if (expectedFullHash != null && !actualHash.equals(expectedFullHash, ignoreCase = true)) {
+            return null to "File content SHA-256 does not match the kept copy."
         }
-        return null
+        return actualHash to null
     }
 
     private fun isSymlink(file: File): Boolean {
